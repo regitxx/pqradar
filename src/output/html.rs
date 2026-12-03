@@ -2,9 +2,7 @@ use crate::model::ScanReport;
 use crate::output::cbom::render_cyclonedx_cbom;
 use crate::util::html_escape;
 
-/// Render a zero-dependency, self-contained interactive HTML PQC security dashboard.
-/// Includes live Mosca's Theorem HNDL sliders, search/filterable findings, migration code diffs,
-/// and one-click CycloneDX 1.6 CBOM JSON download.
+/// Render a clean, minimal, light-editorial offline HTML report (zero external dependencies).
 pub fn render_html_dashboard(report: &ScanReport) -> String {
     let report_json = serde_json::to_string(report)
         .unwrap_or_else(|_| "{}".to_string())
@@ -15,9 +13,9 @@ pub fn render_html_dashboard(report: &ScanReport) -> String {
 
     let s = &report.summary;
     let grade_class = match s.grade.as_str() {
-        "A+" | "A" => "grade-good",
-        "B" | "C" => "grade-warn",
-        _ => "grade-bad",
+        "A+" | "A" => "tone-ok",
+        "B" | "C" => "tone-warn",
+        _ => "tone-bad",
     };
 
     format!(
@@ -26,190 +24,213 @@ pub fn render_html_dashboard(report: &ScanReport) -> String {
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
-<title>PQC Radar — {target_esc}</title>
+<title>PQC Radar Report — {target_esc}</title>
 <style>
   :root {{
-    --bg: #0b1020;
-    --panel: #121a30;
-    --panel-2: #17213c;
-    --border: #253358;
-    --text: #e6edf7;
-    --muted: #93a4c3;
-    --accent: #38bdf8;
-    --good: #22c55e;
-    --warn: #f59e0b;
-    --bad: #ef4444;
-    --purple: #a78bfa;
+    --bg: #fafafa;
+    --surface: #ffffff;
+    --subtle: #f4f4f5;
+    --border: #e4e4e7;
+    --ink: #18181b;
+    --muted: #71717a;
+    --ok: #15803d;
+    --ok-bg: #f0fdf4;
+    --warn: #b45309;
+    --warn-bg: #fffbeb;
+    --bad: #b91c1c;
+    --bad-bg: #fef2f2;
+    --info: #1d4ed8;
+    --info-bg: #eff6ff;
   }}
   * {{ box-sizing: border-box; }}
   body {{
     margin: 0;
-    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Inter, Roboto, sans-serif;
-    background: radial-gradient(circle at top right, #162447, var(--bg) 55%);
-    color: var(--text);
-    line-height: 1.5;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Helvetica, Arial, sans-serif;
+    font-size: 14px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
   }}
-  .wrap {{ max-width: 1280px; margin: 0 auto; padding: 28px 20px 64px; }}
+  .page {{ max-width: 1080px; margin: 0 auto; padding: 36px 24px 72px; }}
   header {{
-    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
-    gap: 16px; border-bottom: 1px solid var(--border); padding-bottom: 20px; margin-bottom: 24px;
+    display: flex; flex-wrap: wrap; justify-content: space-between; align-items: flex-end;
+    gap: 16px; padding-bottom: 20px; border-bottom: 1px solid var(--border); margin-bottom: 28px;
   }}
-  .brand h1 {{ margin: 0; font-size: 24px; letter-spacing: 0.4px; }}
-  .brand .sub {{ color: var(--muted); font-size: 13px; margin-top: 4px; }}
-  .actions {{ display: flex; gap: 10px; flex-wrap: wrap; }}
+  .title {{ margin: 0; font-size: 20px; font-weight: 600; letter-spacing: -0.02em; }}
+  .title span {{ color: var(--muted); font-weight: 400; font-size: 14px; margin-left: 6px; }}
+  .meta-line {{ margin-top: 4px; color: var(--muted); font-size: 13px; }}
+  .actions {{ display: flex; gap: 8px; flex-wrap: wrap; }}
   button.btn {{
-    background: var(--panel-2); color: var(--text); border: 1px solid var(--border);
-    padding: 9px 14px; border-radius: 8px; cursor: pointer; font-weight: 600; font-size: 13px;
+    background: var(--surface); color: var(--ink); border: 1px solid var(--border);
+    padding: 7px 12px; border-radius: 6px; font-size: 13px; font-weight: 500; cursor: pointer;
   }}
-  button.btn:hover {{ border-color: var(--accent); color: var(--accent); }}
-  .grid {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 14px; margin-bottom: 22px; }}
+  button.btn:hover {{ background: var(--subtle); }}
+  .metrics {{
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+    gap: 12px; margin-bottom: 28px;
+  }}
   .card {{
-    background: var(--panel); border: 1px solid var(--border); border-radius: 12px; padding: 18px;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 16px 18px;
   }}
-  .card .label {{ font-size: 12px; text-transform: uppercase; letter-spacing: 0.7px; color: var(--muted); }}
-  .card .big {{ font-size: 32px; font-weight: 800; margin-top: 6px; }}
-  .card .meta {{ font-size: 12px; color: var(--muted); margin-top: 6px; }}
-  .grade-good {{ color: var(--good); }}
-  .grade-warn {{ color: var(--warn); }}
-  .grade-bad {{ color: var(--bad); }}
-  .section-title {{ font-size: 16px; font-weight: 700; margin: 26px 0 12px; display: flex; align-items: center; gap: 8px; }}
-  .mosca-box {{
-    display: grid; grid-template-columns: repeat(auto-fit, minmax(220px, 1fr)); gap: 16px; align-items: center;
+  .card-label {{ font-size: 12px; color: var(--muted); font-weight: 500; }}
+  .card-value {{ font-size: 28px; font-weight: 600; letter-spacing: -0.03em; margin-top: 4px; }}
+  .card-sub {{ font-size: 12px; color: var(--muted); margin-top: 4px; }}
+  .tone-ok {{ color: var(--ok); }}
+  .tone-warn {{ color: var(--warn); }}
+  .tone-bad {{ color: var(--bad); }}
+  h2 {{
+    font-size: 15px; font-weight: 600; letter-spacing: -0.01em;
+    margin: 28px 0 10px;
   }}
-  .slider-group label {{ display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); margin-bottom: 6px; }}
-  .slider-group input[type=range] {{ width: 100%; accent-color: var(--accent); }}
-  .verdict {{
-    margin-top: 14px; padding: 12px 14px; border-radius: 8px; font-size: 13px; font-weight: 600;
-    border: 1px solid var(--border); background: var(--panel-2);
+  .help {{ color: var(--muted); font-size: 13px; margin: -6px 0 12px; }}
+  .mosca-grid {{
+    display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); gap: 18px;
   }}
-  .verdict.overdue {{ border-color: rgba(239,68,68,0.5); color: #fca5a5; }}
-  .verdict.ok {{ border-color: rgba(34,197,94,0.45); color: #86efac; }}
+  .slider-row label {{ display: flex; justify-content: space-between; font-size: 13px; color: var(--muted); margin-bottom: 6px; }}
+  .slider-row label strong {{ color: var(--ink); }}
+  .slider-row input[type=range] {{ width: 100%; accent-color: var(--ink); }}
+  .notice {{
+    margin-top: 14px; padding: 10px 14px; border-radius: 6px; font-size: 13px;
+    border: 1px solid var(--border); background: var(--subtle);
+  }}
+  .notice.overdue {{ background: var(--bad-bg); border-color: #fecaca; color: var(--bad); }}
+  .notice.ok {{ background: var(--ok-bg); border-color: #bbf7d0; color: var(--ok); }}
   .bars {{ display: grid; gap: 8px; }}
-  .bar-row {{ display: grid; grid-template-columns: 160px 1fr 48px; align-items: center; gap: 10px; font-size: 13px; }}
-  .bar-track {{ background: #0c1326; border-radius: 999px; height: 10px; overflow: hidden; border: 1px solid var(--border); }}
-  .bar-fill {{ height: 100%; background: linear-gradient(90deg, var(--accent), var(--purple)); }}
-  .toolbar {{ display: flex; flex-wrap: wrap; gap: 10px; margin-bottom: 12px; }}
+  .bar-row {{ display: grid; grid-template-columns: 150px 1fr 40px; align-items: center; gap: 12px; font-size: 13px; }}
+  .bar-track {{ height: 8px; background: var(--subtle); border-radius: 999px; overflow: hidden; }}
+  .bar-fill {{ height: 100%; background: var(--ink); border-radius: 999px; }}
+  .toolbar {{ display: flex; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }}
   .toolbar input, .toolbar select {{
-    background: var(--panel); color: var(--text); border: 1px solid var(--border);
-    padding: 8px 12px; border-radius: 8px; font-size: 13px;
+    background: var(--surface); color: var(--ink); border: 1px solid var(--border);
+    padding: 7px 10px; border-radius: 6px; font-size: 13px;
   }}
   .toolbar input {{ flex: 1; min-width: 220px; }}
   table {{ width: 100%; border-collapse: collapse; font-size: 13px; }}
-  th, td {{ text-align: left; padding: 10px 12px; border-bottom: 1px solid var(--border); vertical-align: top; }}
-  th {{ color: var(--muted); font-weight: 600; font-size: 11px; text-transform: uppercase; letter-spacing: 0.6px; }}
-  tr:hover td {{ background: rgba(56,189,248,0.04); }}
-  .pill {{
-    display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 11px; font-weight: 700;
+  th, td {{ text-align: left; padding: 10px 10px; border-bottom: 1px solid var(--border); vertical-align: top; }}
+  th {{ color: var(--muted); font-weight: 500; font-size: 12px; }}
+  tr:last-child td {{ border-bottom: none; }}
+  .badge {{
+    display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 600;
   }}
-  .sev-critical {{ background: rgba(239,68,68,0.2); color: #fca5a5; }}
-  .sev-high {{ background: rgba(249,115,22,0.2); color: #fdba74; }}
-  .sev-medium {{ background: rgba(245,158,11,0.2); color: #fcd34d; }}
-  .sev-low {{ background: rgba(56,189,248,0.2); color: #7dd3fc; }}
-  .sev-info {{ background: rgba(34,197,94,0.2); color: #86efac; }}
-  .tag {{ display: inline-block; margin-left: 4px; padding: 1px 6px; border-radius: 4px; font-size: 10px; background: rgba(167,139,250,0.2); color: #ddd6fe; }}
+  .sev-critical {{ background: var(--bad-bg); color: var(--bad); }}
+  .sev-high {{ background: #fff7ed; color: #c2410c; }}
+  .sev-medium {{ background: var(--warn-bg); color: var(--warn); }}
+  .sev-low {{ background: var(--info-bg); color: var(--info); }}
+  .sev-info {{ background: var(--ok-bg); color: var(--ok); }}
+  .tag {{
+    display: inline-block; margin-left: 4px; padding: 1px 5px; border-radius: 4px;
+    font-size: 10px; background: var(--subtle); color: var(--muted); border: 1px solid var(--border);
+  }}
   code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace; font-size: 12px; }}
-  .recipes {{ display: grid; gap: 14px; }}
-  .recipe-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 10px; }}
-  @media (max-width: 820px) {{ .recipe-grid {{ grid-template-columns: 1fr; }} }}
+  .recipes {{ display: grid; gap: 12px; }}
+  .diff-grid {{ display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 10px; }}
+  @media (max-width: 780px) {{ .diff-grid {{ grid-template-columns: 1fr; }} }}
   pre {{
-    margin: 6px 0 0; padding: 12px; border-radius: 8px; background: #090e1c;
-    border: 1px solid var(--border); overflow-x: auto; font-size: 12px;
+    margin: 4px 0 0; padding: 10px 12px; background: var(--subtle); border: 1px solid var(--border);
+    border-radius: 6px; overflow-x: auto; font-size: 12px;
   }}
-  .before-lbl {{ color: #fca5a5; font-size: 11px; font-weight: 700; text-transform: uppercase; }}
-  .after-lbl {{ color: #86efac; font-size: 11px; font-weight: 700; text-transform: uppercase; }}
+  .lbl {{ font-size: 11px; font-weight: 600; color: var(--muted); }}
+  footer {{ margin-top: 40px; padding-top: 16px; border-top: 1px solid var(--border); font-size: 12px; color: var(--muted); display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; }}
 </style>
 </head>
 <body>
-<div class="wrap">
+<div class="page">
   <header>
-    <div class="brand">
-      <h1>PQC Radar <span style="color:var(--accent);font-weight:500;">v{version}</span></h1>
-      <div class="sub">Target: <code>{target_esc}</code> &bull; Mandate: {mandate} &bull; {files_scanned} files scanned in {duration_ms} ms &bull; {generated}</div>
+    <div>
+      <h1 class="title">PQC Radar <span>v{version}</span></h1>
+      <div class="meta-line">Target: <code>{target_esc}</code> &middot; {mandate} &middot; {files_scanned} files scanned in {duration_ms} ms &middot; {generated}</div>
     </div>
     <div class="actions">
-      <button class="btn" onclick="downloadCbom()">Download CycloneDX 1.6 CBOM</button>
-      <button class="btn" onclick="downloadReportJson()">Download Full JSON</button>
+      <button class="btn" onclick="downloadCbom()">Export CycloneDX 1.6 CBOM</button>
+      <button class="btn" onclick="downloadReportJson()">Export JSON</button>
     </div>
   </header>
 
-  <section class="grid">
+  <section class="metrics">
     <div class="card">
-      <div class="label">PQC Readiness Grade</div>
-      <div class="big {grade_class}">{grade} <span style="font-size:18px;font-weight:600;color:var(--muted)">{score}/100</span></div>
-      <div class="meta">{vuln} vulnerable &bull; {safe} quantum-safe ({total} total)</div>
+      <div class="card-label">Readiness Grade</div>
+      <div class="card-value {grade_class}">{grade} <span style="font-size:16px;font-weight:500;color:var(--muted)">{score}/100</span></div>
+      <div class="card-sub">{vuln} vulnerable &middot; {safe} quantum-safe</div>
     </div>
     <div class="card">
-      <div class="label">HNDL Exposure Risk</div>
-      <div class="big" style="color:{hndl_color}">{hndl}/100</div>
-      <div class="meta">{hndl_count} confidentiality / KEX asset(s) exposed</div>
+      <div class="card-label">Harvest-Now-Decrypt-Later Risk</div>
+      <div class="card-value {hndl_class}">{hndl}/100</div>
+      <div class="card-sub">{hndl_count} confidentiality / KEX asset(s)</div>
     </div>
     <div class="card">
-      <div class="label">Crypto-Agility &amp; Lattice Hedge</div>
-      <div class="big" style="color:var(--purple)">{agility}/100</div>
-      <div class="meta">{lattice_safe} lattice PQC &bull; {hash_safe} hash/sym safe</div>
+      <div class="card-label">Crypto-Agility &amp; Hash Hedge</div>
+      <div class="card-value">{agility}/100</div>
+      <div class="card-sub">{lattice_safe} lattice PQC &middot; {hash_safe} hash/sym safe</div>
     </div>
     <div class="card">
-      <div class="label">Mandate Violations</div>
-      <div class="big" style="color:{viol_color}">{violations}</div>
-      <div class="meta">CRIT:{crit} HIGH:{high} MED:{med} LOW:{low}</div>
+      <div class="card-label">Mandate Violations</div>
+      <div class="card-value {viol_class}">{violations}</div>
+      <div class="card-sub">Crit {crit} &middot; High {high} &middot; Med {med} &middot; Low {low}</div>
     </div>
   </section>
 
-  <div class="section-title">Interactive Mosca's Theorem HNDL Calculator (X + Y &gt; Z)</div>
+  <h2>Timeline Check (Mosca's Theorem)</h2>
+  <p class="help">If data shelf-life (X) + migration time (Y) is greater than the threat horizon (Z), traffic recorded today is already at risk.</p>
   <section class="card">
-    <div class="mosca-box">
-      <div class="slider-group">
+    <div class="mosca-grid">
+      <div class="slider-row">
         <label><span>Data Shelf-Life (X)</span><strong><span id="mx-val">{mx}</span> yrs</strong></label>
         <input id="mx" type="range" min="1" max="25" value="{mx}" oninput="updateMosca()" />
       </div>
-      <div class="slider-group">
+      <div class="slider-row">
         <label><span>Migration Time (Y)</span><strong><span id="my-val">{my}</span> yrs</strong></label>
         <input id="my" type="range" min="1" max="10" value="{my}" oninput="updateMosca()" />
       </div>
-      <div class="slider-group">
-        <label><span>Quantum / AI Threat Horizon (Z)</span><strong><span id="mz-val">{mz}</span> yrs</strong></label>
+      <div class="slider-row">
+        <label><span>Threat Horizon (Z)</span><strong><span id="mz-val">{mz}</span> yrs</strong></label>
         <input id="mz" type="range" min="1" max="15" value="{mz}" oninput="updateMosca()" />
       </div>
     </div>
-    <div id="mosca-verdict" class="verdict"></div>
+    <div id="mosca-verdict" class="notice"></div>
   </section>
 
-  <div class="section-title">Cryptographic Algorithm Distribution</div>
+  <h2>Algorithms Found</h2>
   <section class="card">
     <div id="algo-bars" class="bars"></div>
   </section>
 
-  <div class="section-title">Findings Explorer</div>
+  <h2>Findings</h2>
   <section class="card">
     <div class="toolbar">
-      <input id="q" type="text" placeholder="Filter by file, algorithm, context, OID, or rule ID..." oninput="renderFindings()" />
+      <input id="q" type="text" placeholder="Search file, algorithm, OID, or rule..." oninput="renderFindings()" />
       <select id="sev" onchange="renderFindings()">
-        <option value="all">All Severities</option>
+        <option value="all">All severities</option>
         <option value="critical">Critical</option>
         <option value="high">High</option>
         <option value="medium">Medium</option>
         <option value="low">Low</option>
-        <option value="info">Info (Quantum-Safe)</option>
+        <option value="info">Safe / Info</option>
       </select>
-      <select id="hndlOnly" onchange="renderFindings()">
-        <option value="all">All Assets</option>
-        <option value="hndl">HNDL-Exposed Only</option>
-        <option value="vuln">Vulnerable Only</option>
-        <option value="safe">Quantum-Safe Only</option>
+      <select id="mode" onchange="renderFindings()">
+        <option value="all">All assets</option>
+        <option value="hndl">HNDL exposed</option>
+        <option value="vuln">Vulnerable only</option>
+        <option value="safe">Quantum-safe only</option>
       </select>
     </div>
     <div style="overflow-x:auto;">
       <table>
         <thead>
-          <tr><th>Severity</th><th>Algorithm</th><th>Impact</th><th>Location</th><th>Context &amp; Replacement</th></tr>
+          <tr><th>Severity</th><th>Algorithm</th><th>Location</th><th>Details &amp; Fix</th></tr>
         </thead>
         <tbody id="findings-body"></tbody>
       </table>
     </div>
   </section>
 
-  <div class="section-title">Prioritized Migration Playbook</div>
+  <h2>How to Migrate</h2>
   <section id="recipes" class="recipes"></section>
+
+  <footer>
+    <span>Generated locally by PQC Radar v{version} (no data uploaded)</span>
+    <span>AGPL-3.0 Open Source &middot; Commercial / Enterprise licensing available</span>
+  </footer>
 </div>
 
 <script>
@@ -231,34 +252,33 @@ function updateMosca() {{
   const margin = z - (x + y);
   const box = document.getElementById('mosca-verdict');
   if (hndlCount === 0) {{
-    box.className = 'verdict ok';
-    box.textContent = 'No active HNDL-exposed confidentiality assets detected in this scan.';
+    box.className = 'notice ok';
+    box.textContent = 'No active Harvest-Now-Decrypt-Later confidentiality assets detected.';
   }} else if (margin < 0) {{
-    box.className = 'verdict overdue';
-    box.textContent = `OVERDUE BY ${{-margin}} YEAR(S) (X+Y=${{x+y}} > Z=${{z}}): ${{hndlCount}} HNDL-exposed asset(s) protect data whose confidentiality outlives the threat horizon. Deploy hybrid ML-KEM immediately.`;
+    box.className = 'notice overdue';
+    box.textContent = `Overdue by ${{-margin}} year(s) (X + Y = ${{x+y}} > Z = ${{z}}). ${{hndlCount}} asset(s) protect data whose secrecy outlives the threat horizon. Enable hybrid ML-KEM immediately.`;
   }} else {{
-    box.className = 'verdict ok';
-    box.textContent = `Margin: +${{margin}} year(s) (X+Y=${{x+y}} <= Z=${{z}}). Begin structured migration ahead of NIST IR 8547 (2030) and CNSA 2.0 milestones.`;
+    box.className = 'notice ok';
+    box.textContent = `Within horizon (+${{margin}} yr margin, X + Y = ${{x+y}} <= Z = ${{z}}). Plan migration ahead of NIST IR 8547 (2030).`;
   }}
 }}
 
 function renderBars() {{
   const entries = Object.entries(REPORT.summary.by_algorithm || {{}}).sort((a,b) => b[1] - a[1]);
   const max = entries.length ? entries[0][1] : 1;
-  const el = document.getElementById('algo-bars');
-  el.innerHTML = entries.map(([alg, count]) => `
+  document.getElementById('algo-bars').innerHTML = entries.map(([alg, count]) => `
     <div class="bar-row">
       <div><code>${{esc(alg)}}</code></div>
       <div class="bar-track"><div class="bar-fill" style="width:${{Math.round(count / max * 100)}}%"></div></div>
       <div style="text-align:right;color:var(--muted)">${{count}}</div>
     </div>
-  `).join('') || '<div style="color:var(--muted)">No cryptographic assets detected.</div>';
+  `).join('') || '<div style="color:var(--muted)">No cryptographic assets found.</div>';
 }}
 
 function renderFindings() {{
   const q = document.getElementById('q').value.toLowerCase();
   const sev = document.getElementById('sev').value;
-  const mode = document.getElementById('hndlOnly').value;
+  const mode = document.getElementById('mode').value;
   const rows = REPORT.findings.filter(f => {{
     if (sev !== 'all' && f.severity !== sev) return false;
     if (mode === 'hndl' && !f.hndl_exposed) return false;
@@ -274,46 +294,41 @@ function renderFindings() {{
 
   document.getElementById('findings-body').innerHTML = rows.map(f => `
     <tr>
-      <td><span class="pill sev-${{f.severity}}">${{esc(f.severity.toUpperCase())}}</span></td>
-      <td><strong>${{esc(f.algorithm)}}</strong>${{f.key_bits ? `-${{f.key_bits}}` : ''}}
+      <td><span class="badge sev-${{f.severity}}">${{esc(f.severity.toUpperCase())}}</span></td>
+      <td>
+        <strong>${{esc(f.algorithm)}}</strong>${{f.key_bits ? `-${{f.key_bits}}` : ''}}
         ${{f.hndl_exposed ? '<span class="tag">HNDL</span>' : ''}}
         ${{f.in_test_code ? '<span class="tag">TEST</span>' : ''}}
       </td>
-      <td><code>${{esc(f.impact)}}</code></td>
       <td><code>${{esc(f.file_path)}}${{f.line ? `:${{f.line}}` : ''}}</code></td>
       <td>
         <div>${{esc(f.symbol_or_context)}}</div>
-        <div style="color:var(--muted);font-size:12px;margin-top:4px;">&rarr; ${{esc(f.recommended_replacement)}}</div>
-        <div style="color:#c4b5fd;font-size:11px;margin-top:2px;">Hash fallback: ${{esc(f.hash_fallback_option)}}</div>
+        <div style="color:var(--muted);font-size:12px;margin-top:3px;">Fix: ${{esc(f.recommended_replacement)}}</div>
       </td>
     </tr>
-  `).join('') || '<tr><td colspan="5" style="color:var(--muted);text-align:center;">No findings match current filter.</td></tr>';
+  `).join('') || '<tr><td colspan="4" style="color:var(--muted);text-align:center;">No findings match filter.</td></tr>';
 }}
 
 function renderRecipes() {{
-  const el = document.getElementById('recipes');
-  el.innerHTML = (REPORT.migration_plan || []).map(r => `
+  document.getElementById('recipes').innerHTML = (REPORT.migration_plan || []).map(r => `
     <div class="card">
       <div style="display:flex;justify-content:space-between;align-items:center;gap:12px;flex-wrap:wrap;">
-        <div><strong>[${{esc(r.id)}}] ${{esc(r.title)}}</strong></div>
-        <span class="pill sev-${{r.priority}}">${{esc(r.priority.toUpperCase())}} &bull; ${{r.affected_count}} finding(s)</span>
+        <strong>${{esc(r.title)}}</strong>
+        <span class="badge sev-${{r.priority}}">${{r.affected_count}} finding(s)</span>
       </div>
-      <div class="meta" style="margin-top:6px;">
-        <strong>Target:</strong> ${{esc(r.target_standard)}} &nbsp;|&nbsp; <strong>Hash-Based Fallback:</strong> ${{esc(r.hash_based_fallback)}}
-      </div>
-      <div style="font-size:13px;color:var(--muted);margin-top:6px;">${{esc(r.rationale)}}</div>
-      <div class="recipe-grid">
+      <div style="font-size:13px;color:var(--muted);margin-top:4px;">${{esc(r.rationale)}}</div>
+      <div class="diff-grid">
         <div>
-          <div class="before-lbl">Before (Vulnerable)</div>
+          <div class="lbl">Before</div>
           <pre><code>${{esc(r.before_snippet)}}</code></pre>
         </div>
         <div>
-          <div class="after-lbl">After (NIST PQC / Crypto-Agile)</div>
+          <div class="lbl">After (${{esc(r.target_standard)}})</div>
           <pre><code>${{esc(r.after_snippet)}}</code></pre>
         </div>
       </div>
     </div>
-  `).join('') || '<div class="card" style="color:var(--good)">No migration recipes required — target is quantum-ready!</div>';
+  `).join('') || '<div class="card tone-ok">No migrations needed — target is quantum-ready.</div>';
 }}
 
 function downloadJson(obj, filename) {{
@@ -345,24 +360,23 @@ renderRecipes();
         score = s.readiness_score,
         vuln = s.vulnerable_assets,
         safe = s.quantum_safe_assets,
-        total = s.total_assets,
         hndl = s.hndl_risk_score,
-        hndl_color = if s.hndl_risk_score >= 60 {
-            "var(--bad)"
+        hndl_class = if s.hndl_risk_score >= 60 {
+            "tone-bad"
         } else if s.hndl_risk_score >= 25 {
-            "var(--warn)"
+            "tone-warn"
         } else {
-            "var(--good)"
+            "tone-ok"
         },
         hndl_count = s.hndl_exposed_count,
         agility = s.crypto_agility_score,
         lattice_safe = s.lattice_safe_count,
         hash_safe = s.hash_or_symmetric_safe_count,
         violations = s.mandate_violations,
-        viol_color = if s.mandate_violations > 0 {
-            "var(--bad)"
+        viol_class = if s.mandate_violations > 0 {
+            "tone-bad"
         } else {
-            "var(--good)"
+            "tone-ok"
         },
         crit = s.critical_count,
         high = s.high_count,

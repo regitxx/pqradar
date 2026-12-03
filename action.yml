@@ -1,0 +1,95 @@
+name: 'PQC Radar — Post-Quantum Cryptography Readiness Scan'
+description: 'Scan repositories for quantum-vulnerable cryptography, generate CycloneDX 1.6 CBOM & SARIF 2.1.0, and gate PRs against NIST IR 8547 / CNSA 2.0.'
+branding:
+  icon: 'shield'
+  color: 'gray-dark'
+
+inputs:
+  path:
+    description: 'Directory or file path to scan'
+    required: false
+    default: '.'
+  mandate:
+    description: 'Compliance mandate: nist-ir-8547, cnsa-2.0, web3-pq, all'
+    required: false
+    default: 'nist-ir-8547'
+  fail-on:
+    description: 'Fail workflow if non-test vulnerable findings >= critical|high|medium|low (empty = never fail)'
+    required: false
+    default: ''
+  baseline:
+    description: 'Optional path to baseline CBOM/JSON/SARIF to only flag NEW quantum debt'
+    required: false
+    default: ''
+  sarif-file:
+    description: 'Path to write SARIF 2.1.0 output for GitHub Code Scanning'
+    required: false
+    default: 'pqradar.sarif'
+  cbom-file:
+    description: 'Path to write CycloneDX 1.6 CBOM JSON'
+    required: false
+    default: 'pqradar-cbom-1.6.json'
+  version:
+    description: 'Release tag of pqradar to download (default: latest)'
+    required: false
+    default: 'latest'
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install pqradar binary
+      shell: bash
+      run: |
+        set -euo pipefail
+        OS=$(uname -s)
+        ARCH=$(uname -m)
+        ASSET=""
+        if [ "$OS" = "Linux" ] && [ "$ARCH" = "x86_64" ]; then
+          ASSET="pqradar-x86_64-unknown-linux-gnu.tar.gz"
+        elif [ "$OS" = "Darwin" ] && [ "$ARCH" = "arm64" ]; then
+          ASSET="pqradar-aarch64-apple-darwin.tar.gz"
+        elif [ "$OS" = "Darwin" ] && [ "$ARCH" = "x86_64" ]; then
+          ASSET="pqradar-x86_64-apple-darwin.tar.gz"
+        fi
+
+        BIN_DIR="$RUNNER_TEMP/pqradar-bin"
+        mkdir -p "$BIN_DIR"
+
+        if [ -n "$ASSET" ]; then
+          if [ "${{ inputs.version }}" = "latest" ]; then
+            URL="https://github.com/regitxx/pqradar/releases/latest/download/$ASSET"
+          else
+            URL="https://github.com/regitxx/pqradar/releases/download/${{ inputs.version }}/$ASSET"
+          fi
+          if curl -fsSL "$URL" -o "$BIN_DIR/$ASSET"; then
+            tar -xzf "$BIN_DIR/$ASSET" -C "$BIN_DIR"
+            chmod +x "$BIN_DIR/pqradar"
+          fi
+        fi
+
+        if [ ! -x "$BIN_DIR/pqradar" ]; then
+          echo "Prebuilt binary unavailable for $OS/$ARCH — building from source..."
+          cargo install --git https://github.com/regitxx/pqradar.git --root "$BIN_DIR/cargo-root"
+          cp "$BIN_DIR/cargo-root/bin/pqradar" "$BIN_DIR/pqradar"
+        fi
+        echo "$BIN_DIR" >> "$GITHUB_PATH"
+
+    - name: Run PQC Radar scan
+      shell: bash
+      run: |
+        set -euo pipefail
+        BASE_ARGS=("scan" "${{ inputs.path }}" "--mandate" "${{ inputs.mandate }}")
+        if [ -n "${{ inputs.baseline }}" ]; then
+          BASE_ARGS+=("--baseline" "${{ inputs.baseline }}")
+        fi
+
+        # Export CycloneDX 1.6 CBOM & Markdown Job Summary
+        pqradar "${BASE_ARGS[@]}" --format cbom -o "${{ inputs.cbom-file }}"
+        pqradar "${BASE_ARGS[@]}" --format markdown >> "$GITHUB_STEP_SUMMARY"
+
+        # Export SARIF & optionally gate CI
+        SARIF_ARGS=("${BASE_ARGS[@]}" "--format" "sarif" "-o" "${{ inputs.sarif-file }}")
+        if [ -n "${{ inputs.fail-on }}" ]; then
+          SARIF_ARGS+=("--fail-on" "${{ inputs.fail-on }}")
+        fi
+        pqradar "${SARIF_ARGS[@]}"

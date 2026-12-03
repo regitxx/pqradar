@@ -1,0 +1,16 @@
+# Optional project-level configuration for PQC Radar (.pqradar.toml)
+mandate = "nist-ir-8547" # nist-ir-8547 | cnsa-2.0 | web3-pq | all
+shelf_life_years = 7     # Mosca X: how long encrypted data must stay secret
+migration_years = 2      # Mosca Y: estimated years to migrate
+threat_horizon_years = 5 # Mosca Z: estimated years until cryptographically relevant threat
+include_tests = true
+fail_on = "high"         # critical | high | medium | low
+
+exclude_paths = [
+  "legacy-archive/**",
+  "docs/**",
+]
+
+ignore_rules = [
+  # "PQR-CODE-AES128",
+]

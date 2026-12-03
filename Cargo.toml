@@ -1,15 +1,17 @@
 [package]
 name = "pqradar"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "Post-Quantum Cryptography (PQC) Readiness Scanner, CycloneDX 1.6 CBOM Generator, Raw TLS/SSH Hybrid Prober, Auto-Migration Engine & MCP Server"
+description = "Post-Quantum & Post-AI Cryptography Readiness Scanner, CycloneDX 1.6 CBOM Generator, Live TLS/SSH Hybrid & Cert Prober, Auto-Patcher, Web UI & MCP Server"
 repository = "https://github.com/regitxx/pqradar"
-license = "MIT OR Apache-2.0"
+license = "AGPL-3.0-or-later"
 keywords = ["pqc", "post-quantum", "cbom", "cyclonedx", "security", "cryptography"]
 categories = ["command-line-utilities", "cryptography", "development-tools"]
 
 [dependencies]
 base64 = "0.22"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = "1.15"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 toml = "1.1"

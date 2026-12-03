@@ -172,6 +172,8 @@ pub fn compute_risk_summary(findings: &[Finding], config: &ScanConfig) -> RiskSu
         crypto_agility_score,
         mandate: config.mandate,
         mandate_violations,
+        suppressed_count: 0,
+        baseline_new_count: None,
         mosca,
         by_algorithm,
         by_layer,

@@ -1,4 +1,5 @@
 use crate::model::{Mandate, ScanConfig, Severity};
+use crate::web::ServeConfig;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputFormat {
@@ -28,11 +29,20 @@ impl OutputFormat {
 pub enum Command {
     Scan {
         config: ScanConfig,
+        explicit_mandate: bool,
+        explicit_mosca: bool,
         format: OutputFormat,
         output_file: Option<String>,
         fail_on: Option<Severity>,
         no_color: bool,
     },
+    Fix {
+        target: String,
+        apply: bool,
+        patch_out: Option<String>,
+        json_output: bool,
+    },
+    Serve(ServeConfig),
     ProbeTls {
         host: String,
         port: u16,
@@ -62,6 +72,8 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
         "-V" | "--version" | "version" => Ok(Command::Version),
         "mcp" => Ok(Command::Mcp),
         "scan" => parse_scan_args(&args[1..]),
+        "fix" => parse_fix_args(&args[1..]),
+        "serve" => parse_serve_args(&args[1..]),
         "probe" => parse_probe_args(&args[1..]),
         other => Err(format!(
             "Unknown subcommand `{other}`. Run `pqradar --help` for usage."
@@ -71,6 +83,8 @@ pub fn parse_args(args: &[String]) -> Result<Command, String> {
 
 fn parse_scan_args(args: &[String]) -> Result<Command, String> {
     let mut config = ScanConfig::default();
+    let mut explicit_mandate = false;
+    let mut explicit_mosca = false;
     let mut format = OutputFormat::Terminal;
     let mut output_file = None;
     let mut fail_on = None;
@@ -97,6 +111,16 @@ fn parse_scan_args(args: &[String]) -> Result<Command, String> {
                 config.mandate = Mandate::from_str_opt(&val).ok_or_else(|| {
                     format!("Invalid mandate `{val}`. Expected: nist-ir-8547, cnsa-2.0, web3-pq, all")
                 })?;
+                explicit_mandate = true;
+            }
+            "-b" | "--baseline" => {
+                config.baseline_path = Some(next_val(args, &mut i, "--baseline")?);
+            }
+            "--exclude" => {
+                config.exclude_paths.push(next_val(args, &mut i, "--exclude")?);
+            }
+            "--ignore-rule" => {
+                config.ignore_rules.push(next_val(args, &mut i, "--ignore-rule")?);
             }
             "--fail-on" => {
                 let val = next_val(args, &mut i, "--fail-on")?;
@@ -108,16 +132,19 @@ fn parse_scan_args(args: &[String]) -> Result<Command, String> {
                 config.shelf_life_years = next_val(args, &mut i, "--shelf-life")?
                     .parse()
                     .map_err(|_| "--shelf-life must be a positive integer (years)".to_string())?;
+                explicit_mosca = true;
             }
             "--migration-years" => {
                 config.migration_years = next_val(args, &mut i, "--migration-years")?
                     .parse()
                     .map_err(|_| "--migration-years must be a positive integer".to_string())?;
+                explicit_mosca = true;
             }
             "--horizon" => {
                 config.threat_horizon_years = next_val(args, &mut i, "--horizon")?
                     .parse()
                     .map_err(|_| "--horizon must be a positive integer (years)".to_string())?;
+                explicit_mosca = true;
             }
             "--threads" => {
                 config.threads = next_val(args, &mut i, "--threads")?
@@ -143,11 +170,79 @@ fn parse_scan_args(args: &[String]) -> Result<Command, String> {
 
     Ok(Command::Scan {
         config,
+        explicit_mandate,
+        explicit_mosca,
         format,
         output_file,
         fail_on,
         no_color,
     })
+}
+
+fn parse_fix_args(args: &[String]) -> Result<Command, String> {
+    let mut target = ".".to_string();
+    let mut target_set = false;
+    let mut apply = false;
+    let mut patch_out = None;
+    let mut json_output = false;
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--apply" => apply = true,
+            "--json" => json_output = true,
+            "-o" | "--patch-out" => {
+                patch_out = Some(next_val(args, &mut i, "--patch-out")?);
+            }
+            arg if arg.starts_with('-') => return Err(format!("Unknown option `{arg}` for `fix`")),
+            pos => {
+                if !target_set {
+                    target = pos.to_string();
+                    target_set = true;
+                } else {
+                    return Err(format!("Unexpected extra argument `{pos}` for `fix`"));
+                }
+            }
+        }
+        i += 1;
+    }
+
+    Ok(Command::Fix {
+        target,
+        apply,
+        patch_out,
+        json_output,
+    })
+}
+
+fn parse_serve_args(args: &[String]) -> Result<Command, String> {
+    let mut cfg = ServeConfig::default();
+    if let Ok(port_env) = std::env::var("PORT") {
+        if let Ok(p) = port_env.parse::<u16>() {
+            cfg.port = p;
+            cfg.host = "0.0.0.0".to_string();
+        }
+    }
+
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => return Ok(Command::Help),
+            "--host" => cfg.host = next_val(args, &mut i, "--host")?,
+            "-p" | "--port" => {
+                cfg.port = next_val(args, &mut i, "--port")?
+                    .parse()
+                    .map_err(|_| "--port must be 1..65535".to_string())?;
+            }
+            "--allow-local-scan" => cfg.allow_local_scan = true,
+            "--allow-private-net" => cfg.allow_private_net = true,
+            arg => return Err(format!("Unknown option `{arg}` for `serve`")),
+        }
+        i += 1;
+    }
+
+    Ok(Command::Serve(cfg))
 }
 
 fn parse_probe_args(args: &[String]) -> Result<Command, String> {
@@ -240,32 +335,38 @@ fn next_val(args: &[String], i: &mut usize, flag: &str) -> Result<String, String
 
 pub fn help_text() -> String {
     format!(
-        r#"pqradar v{} — Post-Quantum & Post-AI Cryptography Readiness Scanner, CBOM Generator & Live Wire Prober
+        r#"pqradar v{} — Post-Quantum & Post-AI Cryptography Readiness Scanner, CBOM Generator, Live Wire Prober & Web UI
 
 USAGE:
   pqradar scan [PATH] [OPTIONS]
+  pqradar fix [PATH] [--apply] [--patch-out FILE] [--json]
   pqradar probe tls <host[:port]> [--timeout N] [--json]
   pqradar probe ssh <host[:port]> [--timeout N] [--json]
+  pqradar serve [--host 127.0.0.1] [--port 8080] [--allow-local-scan]
   pqradar mcp
 
 SCAN OPTIONS:
-  -f, --format <FMT>        Output format: terminal (default), json, cbom, sarif, html, markdown
+  -f, --format <FMT>        terminal (default), json, cbom, sarif, html, markdown
   -o, --output <FILE>       Write output to file instead of stdout
-  -m, --mandate <PROFILE>   Compliance mandate: nist-ir-8547 (default), cnsa-2.0, web3-pq, all
+  -m, --mandate <PROFILE>   nist-ir-8547 (default), cnsa-2.0, web3-pq, all
+  -b, --baseline <FILE>     Only report NEW findings not present in baseline CBOM/JSON/SARIF
+      --exclude <GLOB>      Exclude path pattern (repeatable; also via .pqradar.toml)
+      --ignore-rule <ID>    Ignore specific rule ID (repeatable; or use inline `pqradar:ignore`)
       --fail-on <SEV>       Exit with code 2 if non-test findings >= critical|high|medium|low
       --shelf-life <YRS>    Mosca X: data confidentiality shelf-life in years (default: 7)
       --migration-years <Y> Mosca Y: estimated migration duration in years (default: 2)
       --horizon <YRS>       Mosca Z: threat horizon in years (default: 5)
-      --no-tests            Exclude test-scoped findings from output
+      --no-tests            Exclude test-scoped findings
       --threads <N>         Worker threads (default: auto)
       --no-color            Disable ANSI colors
 
 EXAMPLES:
   pqradar scan . --mandate cnsa-2.0 --format html -o pqc-report.html
-  pqradar scan ./repo --format cbom -o cbom-1.6.json
-  pqradar scan ./repo --format sarif --fail-on high -o pqradar.sarif
+  pqradar scan . --baseline prev-cbom.json --format sarif --fail-on high
+  pqradar fix ./infra --patch-out pqc-upgrade.patch
   pqradar probe tls cloudflare.com:443
   pqradar probe ssh github.com:22
+  pqradar serve --port 8080 --allow-local-scan
   pqradar mcp
 "#,
         env!("CARGO_PKG_VERSION")

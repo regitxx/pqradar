@@ -1,5 +1,7 @@
 pub mod catalog;
 pub mod cli;
+pub mod config;
+pub mod fixer;
 pub mod mcp;
 pub mod migrate;
 pub mod model;
@@ -9,3 +11,4 @@ pub mod parsers;
 pub mod risk;
 pub mod scanners;
 pub mod util;
+pub mod web;

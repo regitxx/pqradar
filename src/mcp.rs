@@ -2,6 +2,7 @@ use std::io::{self, BufRead, Write};
 
 use serde_json::{Value, json};
 
+use crate::fixer::generate_fixes;
 use crate::model::{Mandate, ScanConfig};
 use crate::net::ssh_probe::probe_ssh_endpoint;
 use crate::net::tls_probe::probe_tls_endpoint;
@@ -120,6 +121,18 @@ pub fn handle_mcp_request_line(raw: &str) -> Option<Value> {
                         },
                         "required": ["host"]
                     }
+                },
+                {
+                    "name": "generate_fixes",
+                    "description": "Generate deterministic PQC unified diff patches for Nginx, OpenSSH, Go go.mod, Dockerfiles, and Terraform TLS policies.",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string", "description": "Directory or file path to generate patches for" },
+                            "apply": { "type": "boolean", "default": false }
+                        },
+                        "required": ["path"]
+                    }
                 }
             ]
         })),
@@ -226,6 +239,15 @@ fn dispatch_tool_call(params: &Value) -> Result<Value, (i32, String)> {
                 .unwrap_or(5);
             let res = probe_ssh_endpoint(host, port, timeout);
             serde_json::to_string_pretty(&res).map_err(|e| (-32000, e.to_string()))?
+        }
+        "generate_fixes" => {
+            let path = args
+                .get("path")
+                .and_then(|v| v.as_str())
+                .ok_or((-32602, "Missing required argument `path`".to_string()))?;
+            let apply = args.get("apply").and_then(|v| v.as_bool()).unwrap_or(false);
+            let patches = generate_fixes(path, apply).map_err(|e| (-32000, e))?;
+            serde_json::to_string_pretty(&patches).map_err(|e| (-32000, e.to_string()))?
         }
         _ => return Err((-32602, format!("Unknown tool: {name}"))),
     };

@@ -76,6 +76,8 @@ pub fn evaluate_ssh_probe(
                 severity,
                 diagnosis,
                 recommendation,
+                cert_metadata: None,
+                cert_chain_length: None,
             }
         }
         Err(err) => NetworkProbeResult {
@@ -95,6 +97,8 @@ pub fn evaluate_ssh_probe(
             severity: Severity::High,
             diagnosis: format!("SSH probe failed: {err}"),
             recommendation: "Verify SSH host/port reachability and firewall policies.".to_string(),
+            cert_metadata: None,
+            cert_chain_length: None,
         },
     }
 }

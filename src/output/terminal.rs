@@ -65,6 +65,16 @@ pub fn render_terminal_report(report: &ScanReport, color: bool) -> String {
         s.info_count,
         s.mandate_violations
     ));
+    if s.suppressed_count > 0 || s.baseline_new_count.is_some() {
+        let base_str = s
+            .baseline_new_count
+            .map(|n| format!("  |  {bold}NEW SINCE BASELINE:{reset} {n}"))
+            .unwrap_or_default();
+        out.push_str(&format!(
+            "  {dim}Suppressed / baselined: {}{reset}{base_str}\n",
+            s.suppressed_count
+        ));
+    }
     if s.web3_exposed_count > 0 {
         out.push_str(&format!(
             "  {bold}{magenta}WEB3 / BLOCKCHAIN EXPOSURE:{reset} {} vulnerable on-chain/wallet primitives (secp256k1 / pairing / ZK)\n",
@@ -235,6 +245,26 @@ pub fn render_probe_terminal(res: &NetworkProbeResult, color: bool) -> String {
         out.push_str(&format!(
             "  {bold}Host Keys:{reset}     {}\n",
             res.host_key_algorithms.join(", ")
+        ));
+    }
+    if let Some(ref cm) = res.cert_metadata {
+        let bits = cm
+            .public_key_bits
+            .filter(|b| !cm.public_key_algorithm.contains(&b.to_string()))
+            .map(|b| format!("-{b}"))
+            .unwrap_or_default();
+        let chain = res
+            .cert_chain_length
+            .map(|c| format!(" (chain: {c} cert(s))"))
+            .unwrap_or_default();
+        let exp = cm.not_after.as_deref().unwrap_or("unknown");
+        out.push_str(&format!(
+            "  {bold}Certificate:{reset}   {}{}  sig={}  expires={}{chain}\n",
+            cm.public_key_algorithm, bits, cm.signature_algorithm, exp
+        ));
+        out.push_str(&format!(
+            "  {bold}Subject:{reset}       {}  |  Issuer: {}\n",
+            cm.subject, cm.issuer
         ));
     }
     out.push_str(&format!("  {bold}Diagnosis:{reset}     {}\n", res.diagnosis));

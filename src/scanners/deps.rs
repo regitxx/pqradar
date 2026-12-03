@@ -73,10 +73,17 @@ pub fn scan_dependency_file(rel_path: &str, path: &Path, text: &str, in_test: bo
     let mut out = Vec::new();
     match fname_lower.as_str() {
         "cargo.toml" => scan_cargo_toml(rel_path, text, in_test, &mut out),
+        "cargo.lock" => scan_cargo_lock(rel_path, text, in_test, &mut out),
         "package.json" => scan_package_json(rel_path, text, in_test, &mut out),
+        "package-lock.json" => scan_package_lock(rel_path, text, in_test, &mut out),
+        "pnpm-lock.yaml" => scan_pnpm_lock(rel_path, text, in_test, &mut out),
         "go.mod" => scan_go_mod(rel_path, text, in_test, &mut out),
-        "requirements.txt" | "requirements-prod.txt" | "pyproject.toml" => {
+        "go.sum" => scan_go_sum(rel_path, text, in_test, &mut out),
+        "requirements.txt" | "requirements-prod.txt" | "pyproject.toml" | "poetry.lock" => {
             scan_python_deps(rel_path, text, in_test, &mut out)
+        }
+        "pom.xml" | "build.gradle" | "build.gradle.kts" => {
+            scan_jvm_build(rel_path, text, in_test, &mut out)
         }
         _ if fname_lower == "dockerfile" || fname_lower.starts_with("dockerfile.") => {
             scan_dockerfile(rel_path, text, in_test, &mut out)
@@ -400,6 +407,180 @@ fn scan_dockerfile(rel_path: &str, text: &str, in_test: bool, out: &mut Vec<Find
                         cert_metadata: None,
                     });
                 }
+            }
+        }
+    }
+}
+
+fn scan_cargo_lock(rel_path: &str, text: &str, in_test: bool, out: &mut Vec<Finding>) {
+    let mut seen = std::collections::HashSet::new();
+    let lines: Vec<&str> = text.lines().collect();
+    for (idx, raw) in lines.iter().enumerate() {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("name = \"") {
+            if let Some(pkg) = rest.strip_suffix('"') {
+                if !seen.insert(pkg.to_string()) {
+                    continue;
+                }
+                let ver = lines
+                    .get(idx + 1)
+                    .and_then(|l| l.trim().strip_prefix("version = \""))
+                    .and_then(|l| l.strip_suffix('"'));
+                for rule in RUST_DEPS {
+                    if pkg.eq_ignore_ascii_case(rule.pkg) {
+                        out.push(emit_dep_finding(
+                            rel_path,
+                            "PQR-LOCK-CARGO",
+                            pkg,
+                            ver,
+                            rule.algo,
+                            rule.note,
+                            rule.is_web3,
+                            Some(idx + 1),
+                            in_test,
+                        ));
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn scan_package_lock(rel_path: &str, text: &str, in_test: bool, out: &mut Vec<Finding>) {
+    let Ok(val) = serde_json::from_str::<serde_json::Value>(text) else {
+        return;
+    };
+    let mut seen = std::collections::HashSet::new();
+    if let Some(pkgs) = val.get("packages").and_then(|p| p.as_object()) {
+        for (path_key, meta) in pkgs {
+            let pkg_name = path_key
+                .rsplit("node_modules/")
+                .next()
+                .unwrap_or(path_key);
+            if pkg_name.is_empty() || !seen.insert(pkg_name.to_string()) {
+                continue;
+            }
+            let ver = meta.get("version").and_then(|v| v.as_str());
+            for rule in JS_DEPS {
+                if pkg_name.eq_ignore_ascii_case(rule.pkg) {
+                    out.push(emit_dep_finding(
+                        rel_path,
+                        "PQR-LOCK-NPM",
+                        pkg_name,
+                        ver,
+                        rule.algo,
+                        rule.note,
+                        rule.is_web3,
+                        None,
+                        in_test,
+                    ));
+                }
+            }
+        }
+    }
+}
+
+fn scan_pnpm_lock(rel_path: &str, text: &str, in_test: bool, out: &mut Vec<Finding>) {
+    let mut seen = std::collections::HashSet::new();
+    for (idx, raw) in text.lines().enumerate() {
+        let trimmed = raw.trim().trim_matches('\'').trim_matches('"');
+        for rule in JS_DEPS {
+            if (trimmed.starts_with(&format!("{}@", rule.pkg))
+                || trimmed.starts_with(&format!("/{}@", rule.pkg))
+                || trimmed.starts_with(&format!("{}:", rule.pkg)))
+                && seen.insert(rule.pkg)
+            {
+                out.push(emit_dep_finding(
+                    rel_path,
+                    "PQR-LOCK-PNPM",
+                    rule.pkg,
+                    None,
+                    rule.algo,
+                    rule.note,
+                    rule.is_web3,
+                    Some(idx + 1),
+                    in_test,
+                ));
+            }
+        }
+    }
+}
+
+fn scan_go_sum(rel_path: &str, text: &str, in_test: bool, out: &mut Vec<Finding>) {
+    let mut seen = std::collections::HashSet::new();
+    for (idx, raw) in text.lines().enumerate() {
+        let mut parts = raw.split_whitespace();
+        let Some(mod_path) = parts.next() else {
+            continue;
+        };
+        let ver = parts.next().map(|v| v.trim_end_matches("/go.mod"));
+        if !seen.insert(mod_path.to_string()) {
+            continue;
+        }
+        if mod_path.contains("github.com/cloudflare/circl") {
+            out.push(emit_dep_finding(
+                rel_path,
+                "PQR-LOCK-GO-PQC",
+                mod_path,
+                ver,
+                "ML-KEM-768",
+                "Transitive Cloudflare CIRCL PQC library",
+                false,
+                Some(idx + 1),
+                in_test,
+            ));
+        } else if mod_path.contains("github.com/ethereum/go-ethereum") || mod_path.contains("btcd/btcec") {
+            out.push(emit_dep_finding(
+                rel_path,
+                "PQR-LOCK-GO-WEB3",
+                mod_path,
+                ver,
+                "secp256k1",
+                "Transitive blockchain secp256k1 dependency",
+                true,
+                Some(idx + 1),
+                in_test,
+            ));
+        } else if mod_path.contains("github.com/golang-jwt/jwt") {
+            out.push(emit_dep_finding(
+                rel_path,
+                "PQR-LOCK-GO-JWT",
+                mod_path,
+                ver,
+                "RSA",
+                "Transitive Go JWT dependency (audit RS256/ES256)",
+                false,
+                Some(idx + 1),
+                in_test,
+            ));
+        }
+    }
+}
+
+fn scan_jvm_build(rel_path: &str, text: &str, in_test: bool, out: &mut Vec<Finding>) {
+    let jvm_rules: &[(&str, &str, &str, bool)] = &[
+        ("bcprov-jdk", "RSA", "BouncyCastle JCA provider (ensure 1.80+ for FIPS 203/204/205)", false),
+        ("bcpqc", "ML-DSA-65", "BouncyCastle Post-Quantum Cryptography provider", false),
+        ("nimbus-jose-jwt", "RSA", "Nimbus JOSE/JWT library (audit RS256/ES256 signing)", false),
+        ("jjwt", "RSA", "Java JWT library (audit RS256/ES256 signing)", false),
+        ("org.web3j", "secp256k1", "Web3j Ethereum SDK (secp256k1 ECDSA)", true),
+    ];
+    let mut seen = std::collections::HashSet::new();
+    for (idx, raw) in text.lines().enumerate() {
+        let lower = raw.to_ascii_lowercase();
+        for &(needle, algo, note, is_web3) in jvm_rules {
+            if lower.contains(needle) && seen.insert(needle) {
+                out.push(emit_dep_finding(
+                    rel_path,
+                    "PQR-DEP-JVM",
+                    needle,
+                    None,
+                    algo,
+                    note,
+                    is_web3,
+                    Some(idx + 1),
+                    in_test,
+                ));
             }
         }
     }

@@ -533,7 +533,7 @@ fn test_cli_binary_formats_and_ci_exit_codes() {
     assert!(st_html.status.success());
     let html_text = fs::read_to_string(&html_path).unwrap();
     assert!(html_text.contains("PQC Radar"));
-    assert!(html_text.contains("Interactive Mosca"));
+    assert!(html_text.contains("Mosca's Theorem"));
 
     let _ = fs::remove_dir_all(&out_dir);
 }
@@ -589,7 +589,7 @@ fn test_polyglot_scan_cbom_sarif_html_and_mcp() {
         r#"{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}"#,
     )
     .unwrap();
-    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 4);
+    assert_eq!(list_resp["result"]["tools"].as_array().unwrap().len(), 5);
 
     let call_req = serde_json::json!({
         "jsonrpc": "2.0",
@@ -606,4 +606,191 @@ fn test_polyglot_scan_cbom_sarif_html_and_mcp() {
     let cbom_text = call_resp["result"]["content"][0]["text"].as_str().unwrap();
     let cbom_parsed: serde_json::Value = serde_json::from_str(cbom_text).unwrap();
     assert_eq!(cbom_parsed["specVersion"], "1.6");
+
+    let fix_req = serde_json::json!({
+        "jsonrpc": "2.0",
+        "id": 4,
+        "method": "tools/call",
+        "params": {
+            "name": "generate_fixes",
+            "arguments": {
+                "path": sample.to_string_lossy(),
+                "apply": false
+            }
+        }
+    });
+    let fix_resp = handle_mcp_request_line(&fix_req.to_string()).unwrap();
+    let fix_text = fix_resp["result"]["content"][0]["text"].as_str().unwrap();
+    let fixes: serde_json::Value = serde_json::from_str(fix_text).unwrap();
+    assert!(fixes.as_array().unwrap().len() >= 4);
+}
+
+#[test]
+fn test_lockfiles_inline_ignore_config_and_baseline_diff() {
+    let dir = unique_temp_dir("v02_features");
+
+    // 1. Deep lockfiles
+    fs::write(
+        dir.join("Cargo.lock"),
+        "[[package]]\nname = \"k256\"\nversion = \"0.13.4\"\n\n[[package]]\nname = \"slh-dsa\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("package-lock.json"),
+        r#"{"packages":{"node_modules/ethers":{"version":"6.13.0"}}}"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.join("go.sum"),
+        "github.com/cloudflare/circl v1.6.0 h1:abc=\ngithub.com/golang-jwt/jwt/v5 v5.2.0 h1:def=\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.join("pom.xml"),
+        "<dependencies><dependency><artifactId>bcprov-jdk18on</artifactId></dependency></dependencies>\n",
+    )
+    .unwrap();
+
+    // 2. Inline pqradar:ignore suppression
+    fs::write(
+        dir.join("app.py"),
+        "import hashlib\n# pqradar:ignore legacy checksum for cache key only\nhashlib.md5(b'cache')\nhashlib.sha1(b'real_issue')\n",
+    )
+    .unwrap();
+
+    // 3. Excluded directory via exclude_paths
+    fs::create_dir_all(dir.join("legacy")).unwrap();
+    fs::write(dir.join("legacy/old.py"), "import hashlib\nhashlib.md5(b'old')\n").unwrap();
+
+    let cfg = ScanConfig {
+        target: dir.to_string_lossy().to_string(),
+        exclude_paths: vec!["legacy/**".to_string()],
+        ..ScanConfig::default()
+    };
+    let report = run_scan(&cfg).unwrap();
+
+    assert!(report.findings.iter().any(|f| f.file_path == "Cargo.lock" && f.algorithm == "secp256k1"));
+    assert!(report.findings.iter().any(|f| f.file_path == "package-lock.json" && f.algorithm == "secp256k1"));
+    assert!(report.findings.iter().any(|f| f.file_path == "go.sum" && f.algorithm == "ML-KEM-768"));
+    assert!(report.findings.iter().any(|f| f.file_path == "pom.xml"));
+    // MD5 in app.py was suppressed via pqradar:ignore, SHA-1 was kept, legacy/old.py was excluded
+    assert!(!report.findings.iter().any(|f| f.file_path == "app.py" && f.algorithm == "MD5"));
+    assert!(report.findings.iter().any(|f| f.file_path == "app.py" && f.algorithm == "SHA-1"));
+    assert!(!report.findings.iter().any(|f| f.file_path.starts_with("legacy/")));
+    assert_eq!(report.summary.suppressed_count, 1);
+
+    // 4. Baseline diffing: write CBOM as baseline, re-scan -> 0 new findings!
+    let baseline_path = dir.join("baseline.json");
+    fs::write(
+        &baseline_path,
+        serde_json::to_string_pretty(&render_cyclonedx_cbom(&report)).unwrap(),
+    )
+    .unwrap();
+
+    let mut cfg_base = cfg.clone();
+    cfg_base.baseline_path = Some(baseline_path.to_string_lossy().to_string());
+    let rep_zero = run_scan(&cfg_base).unwrap();
+    assert_eq!(rep_zero.findings.len(), 0);
+    assert_eq!(rep_zero.summary.baseline_new_count, Some(0));
+
+    // Add one brand-new vulnerable file -> baseline diff catches ONLY that new finding!
+    fs::write(dir.join("new_leak.py"), "import hashlib\nhashlib.md5(b'new')\n").unwrap();
+    let rep_new = run_scan(&cfg_base).unwrap();
+    assert_eq!(rep_new.findings.len(), 1);
+    assert_eq!(rep_new.findings[0].file_path, "new_leak.py");
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_automated_fixer_dry_run_and_apply() {
+    use pqradar::fixer::generate_fixes;
+
+    let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/sample_polyglot_app");
+    let dir = unique_temp_dir("fixer_apply");
+    for entry in fs::read_dir(&sample).unwrap().flatten() {
+        if entry.file_type().unwrap().is_file() {
+            fs::copy(entry.path(), dir.join(entry.file_name())).unwrap();
+        }
+    }
+
+    let dry = generate_fixes(dir.to_str().unwrap(), false).unwrap();
+    assert_eq!(dry.len(), 5, "Expected 5 config patches (nginx, sshd, go.mod, Dockerfile, kms.tf)");
+    assert!(dry.iter().all(|p| p.unified_diff.contains("--- a/") && p.unified_diff.contains("+++ b/")));
+
+    // Apply fixes
+    let applied = generate_fixes(dir.to_str().unwrap(), true).unwrap();
+    assert_eq!(applied.len(), 5);
+
+    // Verify idempotency: second run finds 0 remaining patches
+    let after = generate_fixes(dir.to_str().unwrap(), false).unwrap();
+    assert!(after.is_empty(), "Expected 0 remaining patches after apply, got: {after:?}");
+
+    // Verify patched files actually contain PQC directives
+    assert!(fs::read_to_string(dir.join("nginx.conf")).unwrap().contains("X25519MLKEM768"));
+    assert!(fs::read_to_string(dir.join("sshd_config")).unwrap().contains("mlkem768x25519-sha256"));
+    assert!(fs::read_to_string(dir.join("go.mod")).unwrap().contains("go 1.24"));
+    assert!(fs::read_to_string(dir.join("Dockerfile")).unwrap().contains("golang:1.24"));
+    assert!(fs::read_to_string(dir.join("kms.tf")).unwrap().contains("PQ-2025-09"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn test_web_router_security_and_svg_badges() {
+    use pqradar::web::{
+        ServeConfig, badge_svg_for_probe, parse_public_github_url, route_request,
+        validate_probe_host,
+    };
+
+    let cfg = ServeConfig {
+        allow_local_scan: true,
+        allow_private_net: false,
+        ..ServeConfig::default()
+    };
+
+    // Minimal light editorial web UI
+    let home = route_request("GET", "/", &[], &cfg);
+    assert_eq!(home.status, 200);
+    let html = String::from_utf8(home.body).unwrap();
+    assert!(html.contains("#fafafa"));
+    assert!(html.contains("Is your encryption ready for post-quantum?"));
+
+    // Health endpoint
+    let health = route_request("GET", "/health", &[], &cfg);
+    assert_eq!(health.status, 200);
+
+    // SSRF & GitHub URL validation
+    assert!(validate_probe_host("127.0.0.1", false).is_err());
+    assert!(validate_probe_host("169.254.169.254", false).is_err());
+    assert!(validate_probe_host("localhost", false).is_err());
+    assert!(validate_probe_host("cloudflare.com", false).is_ok());
+
+    assert_eq!(
+        parse_public_github_url("https://github.com/regitxx/pqradar").unwrap(),
+        "https://github.com/regitxx/pqradar.git"
+    );
+    assert!(parse_public_github_url("https://evil.example/foo/bar").is_err());
+    assert!(parse_public_github_url("https://github.com/a/b;rm -rf /").is_err());
+
+    // Local scan API returns report + CBOM + fixes
+    let sample = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("examples/sample_polyglot_app");
+    let body = serde_json::json!({
+        "target": sample.to_string_lossy(),
+        "mandate": "all"
+    })
+    .to_string();
+    let scan_resp = route_request("POST", "/api/scan", body.as_bytes(), &cfg);
+    assert_eq!(scan_resp.status, 200);
+    let val: serde_json::Value = serde_json::from_slice(&scan_resp.body).unwrap();
+    assert_eq!(val["cbom"]["specVersion"], "1.6");
+    assert!(val["fixes"].as_array().unwrap().len() >= 4);
+
+    // Dynamic SVG badge generation
+    let probe = probe_tls_with_transport("cloudflare.com", 443, |_ch| {
+        let sh = mock_tls13_server_hello(GROUP_X25519_MLKEM768);
+        parse_server_hello_handshake(&sh[5..])
+    });
+    let svg = badge_svg_for_probe(&probe);
+    assert!(svg.contains("<svg") && svg.contains("X25519MLKEM768") && svg.contains("#15803d"));
 }

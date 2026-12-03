@@ -3,6 +3,7 @@ use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
 
 use crate::model::{NetworkProbeResult, Severity, TlsPqcStatus};
+use crate::net::tls_cert::fetch_live_tls_certificate;
 
 pub const GROUP_X25519: u16 = 0x001D;
 pub const GROUP_SECP256R1: u16 = 0x0017;
@@ -28,12 +29,29 @@ pub struct ParsedServerHello {
 
 /// Probe a live TLS endpoint over raw TCP sockets (zero OpenSSL dependency!)
 /// Tests NIST FIPS 203 `X25519MLKEM768` (0x11EC), legacy draft Kyber (0x6399),
-/// classical fallback, and middlebox fragmentation drops (>1.2 KB ClientHello).
+/// classical fallback, middlebox fragmentation drops (>1.2 KB ClientHello),
+/// AND inspects the live server's X.509 certificate chain via TLS 1.3/1.2.
 pub fn probe_tls_endpoint(host: &str, port: u16, timeout_secs: u64) -> NetworkProbeResult {
     let timeout = Duration::from_secs(timeout_secs.max(1));
-    probe_tls_with_transport(host, port, |client_hello| {
+    let mut res = probe_tls_with_transport(host, port, |client_hello| {
         send_and_parse_hello(host, port, client_hello, timeout)
-    })
+    });
+
+    if res.status != "connection_failed" {
+        if let Some((cert_meta, chain_len)) = fetch_live_tls_certificate(host, port, timeout) {
+            if cert_meta.expires_after_2030 {
+                res.diagnosis.push_str(&format!(
+                    " Live certificate ({}) expires >= 2030 ({}), past the NIST IR 8547 deprecation cutoff.",
+                    cert_meta.public_key_algorithm,
+                    cert_meta.not_after.as_deref().unwrap_or("unknown")
+                ));
+            }
+            res.cert_metadata = Some(cert_meta);
+            res.cert_chain_length = Some(chain_len);
+        }
+    }
+
+    res
 }
 
 /// Core TLS 1.3 PQC & middlebox drop probing state machine parameterized over transport exchange.
@@ -80,6 +98,8 @@ where
                             tls_version_name(sh.negotiated_version)
                         ),
                         recommendation: "Keep TLS 1.3 + X25519MLKEM768 active; next milestone is migrating X.509 server authentication certificates to ML-DSA when CA/browser ecosystems finalize PQ certs.".to_string(),
+                        cert_metadata: None,
+                        cert_chain_length: None,
                     };
                 }
             }
@@ -106,6 +126,8 @@ where
                             severity: Severity::Medium,
                             diagnosis: "Server negotiated deprecated draft `X25519Kyber768Draft00` (0x6399) and did NOT negotiate finalized FIPS 203 `X25519MLKEM768` (0x11EC). Modern clients are dropping draft 0x6399.".to_string(),
                             recommendation: "Upgrade TLS stack (OpenSSL 3.5+, Go 1.24+, BoringSSL, or updated Nginx/Envoy) to enable standardized X25519MLKEM768 (0x11EC / RFC 10024).".to_string(),
+                            cert_metadata: None,
+                            cert_chain_length: None,
                         };
                     }
                 }
@@ -131,6 +153,8 @@ where
                         "HNDL VULNERABLE: Server ignored X25519MLKEM768 (0x11EC) and fell back to classical `{grp}`. Recorded TLS traffic can be decrypted retroactively."
                     ),
                     recommendation: "Enable hybrid ML-KEM key exchange immediately: OpenSSL 3.5+ (`Groups = X25519MLKEM768:X25519`), Go 1.24+ (enabled by default), or place behind a PQC-capable TLS edge proxy.".to_string(),
+                    cert_metadata: None,
+                    cert_chain_length: None,
                 };
             }
 
@@ -156,6 +180,8 @@ where
                     sh.cipher_suite
                 ),
                 recommendation: "Enable TLS 1.3 with X25519MLKEM768 and disable legacy TLS versions.".to_string(),
+                cert_metadata: None,
+                cert_chain_length: None,
             }
         }
         Err(pqc_err) => {
@@ -184,6 +210,8 @@ where
                         "MIDDLEBOX PQC INTERFERENCE DETECTED: Large (~1.4 KB) PQC ClientHello failed ({pqc_err}), whereas a compact classical ClientHello succeeded! A firewall, load balancer, IDS, or TLS proxy is dropping multi-packet ML-KEM ClientHello frames."
                     ),
                     recommendation: "Audit network middleboxes/firewalls/WAFs on path for TLS ClientHello reassembly & MTU handling (>1500 byte ClientHello) before rolling out PQC.".to_string(),
+                    cert_metadata: None,
+                    cert_chain_length: None,
                 };
             }
 
@@ -204,6 +232,8 @@ where
                 severity: Severity::High,
                 diagnosis: format!("TLS connection/handshake failed: {pqc_err}"),
                 recommendation: "Verify host reachability, port, firewall rules, and DNS resolution.".to_string(),
+                cert_metadata: None,
+                cert_chain_length: None,
             }
         }
     }

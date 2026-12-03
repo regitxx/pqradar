@@ -1,61 +1,74 @@
 # PQC Radar (`pqradar`)
 
-**Zero-dependency Rust CLI, CycloneDX 1.6 CBOM generator, AST-aware Post-Quantum Cryptography (PQC) scanner, raw TLS/SSH hybrid wire prober, and built-in MCP server.**
+**Fast, zero-dependency Post-Quantum Cryptography (PQC) scanner, CycloneDX 1.6 CBOM generator, live TLS/SSH hybrid & certificate prober, automated config patcher, minimal Web UI, and MCP server.**
 
-Built for rapid cryptographic inventory & migration in response to accelerated **NIST IR 8547 (2026)**, **NSA CNSA 2.0**, and **post-AI / post-quantum** migration mandates.
-
----
-
-## Key Capabilities
-
-1. **AST-Aware, Comment-Immune Multi-Language Source Scanner**
-   - Supports **Python, TypeScript/JavaScript, Go, Rust, Solidity, Java, Kotlin, C/C++, C#, Swift**.
-   - Full language-specific lexing + import alias resolution (`from ... import rsa as my_rsa`, `import { generateKeyPairSync as genKey }`) + balanced call-expression parsing + Rust `#[cfg(test)]` scope tracking.
-   - Zero regex false positives in comments, docstrings, or `console.log`/`print` statements.
-   - Detects both **classical/Web3 vulnerabilities** (`RSA`, `ECDSA`, `Ed25519`, `X25519`, `secp256k1`, `ecrecover`, `BLS12-381`, `KZG`, `Groth16`, `MD5`/`SHA-1`) and **adopted PQC** (`ML-KEM`, `ML-DSA`, `FN-DSA/Falcon`, `SLH-DSA`, `XMSS`, `LMS`, hash-based `STARKs`).
-2. **Native Binary Cryptographic Artifact Parsers**
-   - Pure-Rust **ASN.1 DER / X.509 / PKCS#8 / PKCS#1 / SEC1** parser (extracts exact RSA modulus bit lengths, EC curve OIDs, Subject/Issuer CN, and flags certificates expiring >= 2030).
-   - Pure-Rust **OpenSSH** public key & `openssh-key-v1` private key binary decoder.
-   - **JWK / JWKS** JSON key decoder.
-3. **Dependencies, Runtime Baselines & Infrastructure-as-Code**
-   - Scans `Cargo.toml`, `package.json`, `go.mod` (flags `go < 1.24` lacking native `X25519MLKEM768`), `requirements.txt`, `pyproject.toml`, `Dockerfile` (`golang < 1.24`, `node < 24`).
-   - Scans `nginx.conf`, `sshd_config`, Terraform (`.tf` KMS/ACM/ALB TLS policies), Envoy, and Kubernetes `cert-manager` YAML.
-4. **Zero-Dependency Raw-Socket Wire Probers (TLS 1.3 + SSH-2.0)**
-   - **`pqradar probe tls <host[:port]>`**: Crafts a real RFC 8446 / RFC 10024 TLS 1.3 `ClientHello` with mathematically valid FIPS 203 **ML-KEM-768** polynomial coefficients (`< 3329`) for **`X25519MLKEM768` (`0x11EC`)**, detects legacy draft `X25519Kyber768Draft00` (`0x6399`), classical fallback, AND **middlebox packet drops** on >1.2 KB ClientHello frames—without requiring OpenSSL 3.5 locally!
-   - **`pqradar probe ssh <host[:port]>`**: Parses raw RFC 4253 `SSH_MSG_KEXINIT` packets to check for **`mlkem768x25519-sha256`** and `sntrup761x25519-sha512`.
-5. **Mosca's Theorem (`X + Y > Z`), Crypto-Agility & Lattice-Hedge Scoring**
-   - Computes **Readiness Grade (A+ to F)**, **Harvest-Now-Decrypt-Later (HNDL) Risk**, and a **Crypto-Agility / Lattice-Hedge Score** rewarding dual-family resilience (NIST lattice PQC + hash-based `SLH-DSA`/STARK fallback).
-6. **Standards Outputs & Native AI Agent MCP Server**
-   - `--format terminal | json | cbom | sarif | html | markdown`
-   - Schema-aligned **CycloneDX 1.6 CBOM**, GitHub Code Scanning **SARIF 2.1.0**, and an **offline Interactive HTML Dashboard** with live Mosca sliders & downloadable CBOM.
-   - **`pqradar mcp`**: Built-in JSON-RPC 2.0 stdio MCP server exposing `scan_path`, `generate_cbom`, `probe_tls`, and `probe_ssh` to AI coding agents.
+Built in Rust for developers, security teams, and Web3 builders migrating to **NIST FIPS 203 / 204 / 205**, **NIST IR 8547 (2026)**, and **NSA CNSA 2.0**.
 
 ---
 
-## Quick Start
+## Features
+
+- **AST-Aware Code & Web3 Scanner:** Tokenizes Python, TypeScript/JS, Go, Rust, Solidity, Java, Kotlin, C/C++, C#, and Swift. Ignores comments/logs, resolves import aliases, extracts key sizes, tracks `#[cfg(test)]`, and detects both classical/Web3 vulnerabilities (`RSA`, `ECDSA`, `secp256k1`, `ecrecover`, `BLS12-381`, `KZG`, `Groth16`) and adopted PQC (`ML-KEM`, `ML-DSA`, `Falcon`, `SLH-DSA`, `STARKs`).
+- **Binary Keys, Certs, Lockfiles & Cloud Infra:** Pure-Rust ASN.1 X.509/PKCS#8/PKCS#1/SEC1 decoder (flags certs expiring >= 2030), OpenSSH public/private key decoder, JWK/JWKS parser, deep lockfiles (`Cargo.lock`, `package-lock.json`, `pnpm-lock.yaml`, `go.sum`, `pom.xml`, `build.gradle`), Dockerfiles, Nginx, `sshd_config`, Terraform, Envoy, and Kubernetes `cert-manager`.
+- **Live TLS 1.3 & SSH-2.0 Probing:**
+  - `pqradar probe tls host:443`: Crafts a raw FIPS 203 **ML-KEM-768** `ClientHello` (`X25519MLKEM768` / `0x11EC`), detects outdated Kyber draft (`0x6399`), detects firewalls dropping >1.2 KB PQC ClientHellos, **and** inspects the server's live X.509 certificate chain.
+  - `pqradar probe ssh host:22`: Parses raw `SSH_MSG_KEXINIT` packets for `mlkem768x25519-sha256` and `sntrup761x25519`.
+- **CI / Team Ergonomics:** `.pqradar.toml` project config, inline `pqradar:ignore` suppressions, `--baseline prev-cbom.json` diffing (fail only on *new* quantum debt), and `pqradar fix` deterministic unified diff patching for Nginx, OpenSSH, `go.mod`, `Dockerfile`, and Terraform.
+- **Minimal Built-In Web UI & Badges:** `pqradar serve --port 8080` serves a clean web checker for websites, SSH servers, and public GitHub repos, plus embeddable SVG badges (`/badge/tls?host=example.com`).
+- **Standards & AI Agent Integration:** CycloneDX 1.6 CBOM, SARIF 2.1.0, offline minimal HTML report, GitHub Action (`action.yml`), and built-in JSON-RPC stdio MCP server (`pqradar mcp`).
+
+---
+
+## Install & Quick Start
 
 ```bash
-# Build optimized single binary
-cargo build --release
-
-# Scan a repository (terminal summary + prioritized migration playbook)
-./target/release/pqradar scan ./examples/sample_polyglot_app
-
-# Generate offline interactive HTML dashboard
-./target/release/pqradar scan ./examples/sample_polyglot_app --format html -o pqc-dashboard.html
-
-# Generate CycloneDX 1.6 CBOM JSON
-./target/release/pqradar scan ./examples/sample_polyglot_app --format cbom -o cbom-1.6.json
-
-# CI/CD Gate with SARIF 2.1.0 (exits with code 2 on findings >= high)
-./target/release/pqradar scan . --mandate cnsa-2.0 --format sarif --fail-on high -o pqradar.sarif
-
-# Live TLS 1.3 X25519MLKEM768 & middlebox probe
-./target/release/pqradar probe tls cloudflare.com:443
-
-# Live SSH-2.0 mlkem768x25519-sha256 probe
-./target/release/pqradar probe ssh github.com:22
-
-# Start MCP stdio server for AI agents
-./target/release/pqradar mcp
+# Build from source (requires Rust 1.85+)
+cargo install --git https://github.com/regitxx/pqradar.git
+# or download a prebuilt binary from GitHub Releases
 ```
+
+```bash
+# 1. Check a live website (hybrid X25519MLKEM768 + live X.509 certificate + middlebox test)
+pqradar probe tls cloudflare.com:443
+
+# 2. Check a live SSH server (mlkem768x25519-sha256)
+pqradar probe ssh github.com:22
+
+# 3. Scan a repository & generate a clean offline HTML report
+pqradar scan ./examples/sample_polyglot_app --format html -o pqc-report.html
+
+# 4. Export a CycloneDX 1.6 CBOM & gate CI only on NEW findings
+pqradar scan . --format cbom -o baseline-cbom.json
+pqradar scan . --baseline baseline-cbom.json --format sarif --fail-on high -o pqradar.sarif
+
+# 5. Preview or apply automated PQC config patches
+pqradar fix ./examples/sample_polyglot_app
+pqradar fix ./examples/sample_polyglot_app --apply
+
+# 6. Launch the minimal Web UI locally (or deploy via Dockerfile)
+pqradar serve --port 8080 --allow-local-scan
+
+# 7. Run as an MCP server for AI coding agents
+pqradar mcp
+```
+
+---
+
+## GitHub Action
+
+Drop PQC scanning and SARIF Code Scanning into any GitHub repository:
+
+```yaml
+- uses: regitxx/pqradar@v0.2.0
+  with:
+    path: '.'
+    mandate: 'nist-ir-8547'
+    fail-on: 'high'
+```
+
+---
+
+## Licensing (Open-Core)
+
+- **Open Source (Free Forever):** Licensed under **GNU AGPL-3.0** ([LICENSE](LICENSE)). Free for individuals, open-source projects, and teams complying with AGPL-3.0.
+- **Commercial / Enterprise License:** Organizations embedding PQC Radar in proprietary services/products without AGPL-3.0 obligations, or requiring enterprise fleet governance and support, can license commercially — see [COMMERCIAL-LICENSE.md](COMMERCIAL-LICENSE.md).

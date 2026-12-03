@@ -1,0 +1,854 @@
+use std::fs;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
+use std::process::Command;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+
+use crate::fixer::generate_fixes;
+use crate::model::{Mandate, NetworkProbeResult, ScanConfig};
+use crate::net::ssh_probe::probe_ssh_endpoint;
+use crate::net::tls_probe::probe_tls_endpoint;
+use crate::output::cbom::render_cyclonedx_cbom;
+use crate::scanners::run_scan;
+use crate::util::html_escape;
+
+#[derive(Debug, Clone)]
+pub struct ServeConfig {
+    pub host: String,
+    pub port: u16,
+    pub allow_local_scan: bool,
+    pub allow_private_net: bool,
+}
+
+impl Default for ServeConfig {
+    fn default() -> Self {
+        Self {
+            host: "127.0.0.1".to_string(),
+            port: 8080,
+            allow_local_scan: false,
+            allow_private_net: false,
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct HttpResponse {
+    pub status: u16,
+    pub status_text: &'static str,
+    pub content_type: &'static str,
+    pub body: Vec<u8>,
+}
+
+impl HttpResponse {
+    pub fn ok_html(html: String) -> Self {
+        Self {
+            status: 200,
+            status_text: "OK",
+            content_type: "text/html; charset=utf-8",
+            body: html.into_bytes(),
+        }
+    }
+
+    pub fn ok_svg(svg: String) -> Self {
+        Self {
+            status: 200,
+            status_text: "OK",
+            content_type: "image/svg+xml; charset=utf-8",
+            body: svg.into_bytes(),
+        }
+    }
+
+    pub fn ok_json(val: &Value) -> Self {
+        Self {
+            status: 200,
+            status_text: "OK",
+            content_type: "application/json; charset=utf-8",
+            body: serde_json::to_vec(val).unwrap_or_else(|_| b"{}".to_vec()),
+        }
+    }
+
+    pub fn err_json(status: u16, status_text: &'static str, msg: &str) -> Self {
+        Self {
+            status,
+            status_text,
+            content_type: "application/json; charset=utf-8",
+            body: serde_json::to_vec(&json!({ "error": msg })).unwrap_or_default(),
+        }
+    }
+}
+
+/// Start the embedded minimal PQC Radar Web UI & API server.
+pub fn run_web_server(cfg: ServeConfig) -> Result<(), String> {
+    let bind_addr = format!("{}:{}", cfg.host, cfg.port);
+    let listener = TcpListener::bind(&bind_addr)
+        .map_err(|e| format!("Failed to bind HTTP server on {bind_addr}: {e}"))?;
+
+    eprintln!(
+        "pqradar v{} web UI listening on http://{bind_addr} (local_scan={}, private_net={})",
+        env!("CARGO_PKG_VERSION"),
+        cfg.allow_local_scan,
+        cfg.allow_private_net
+    );
+
+    for stream_res in listener.incoming() {
+        let Ok(stream) = stream_res else {
+            continue;
+        };
+        let cfg_clone = cfg.clone();
+        thread::spawn(move || {
+            let _ = handle_connection(stream, &cfg_clone);
+        });
+    }
+    Ok(())
+}
+
+fn handle_connection(mut stream: TcpStream, cfg: &ServeConfig) -> Result<(), String> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
+
+    let mut reader = BufReader::new(stream.try_clone().map_err(|e| e.to_string())?);
+    let mut request_line = String::new();
+    let n = reader.read_line(&mut request_line).map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Ok(());
+    }
+
+    let parts: Vec<&str> = request_line.trim().split_whitespace().collect();
+    if parts.len() < 2 {
+        return Ok(());
+    }
+    let method = parts[0];
+    let target = parts[1];
+
+    // Read headers
+    let mut content_length = 0usize;
+    loop {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).map_err(|e| e.to_string())?;
+        if read == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_length = v.trim().parse().unwrap_or(0);
+            }
+        }
+    }
+
+    if content_length > 65_536 {
+        write_http_response(
+            &mut stream,
+            &HttpResponse::err_json(413, "Payload Too Large", "Request body exceeds 64 KB limit"),
+        )?;
+        return Ok(());
+    }
+
+    let mut body = vec![0u8; content_length];
+    if content_length > 0 {
+        reader.read_exact(&mut body).map_err(|e| e.to_string())?;
+    }
+
+    let resp = route_request(method, target, &body, cfg);
+    write_http_response(&mut stream, &resp)
+}
+
+fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> Result<(), String> {
+    let header = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        resp.status,
+        resp.status_text,
+        resp.content_type,
+        resp.body.len()
+    );
+    stream
+        .write_all(header.as_bytes())
+        .map_err(|e| e.to_string())?;
+    stream.write_all(&resp.body).map_err(|e| e.to_string())?;
+    let _ = stream.flush();
+    Ok(())
+}
+
+/// Pure HTTP router (unit-testable without opening sockets).
+pub fn route_request(method: &str, target: &str, body: &[u8], cfg: &ServeConfig) -> HttpResponse {
+    let (path, query) = target.split_once('?').unwrap_or((target, ""));
+
+    match (method, path) {
+        ("GET", "/") => HttpResponse::ok_html(render_web_ui(cfg.allow_local_scan)),
+        ("GET", "/health") => HttpResponse::ok_json(&json!({
+            "status": "ok",
+            "tool": "pqradar",
+            "version": env!("CARGO_PKG_VERSION")
+        })),
+        ("GET", "/api/probe/tls") => handle_probe_api("tls", query, cfg),
+        ("GET", "/api/probe/ssh") => handle_probe_api("ssh", query, cfg),
+        ("GET", "/badge/tls") => handle_badge_tls(query, cfg),
+        ("POST", "/api/scan") => handle_scan_api(body, cfg),
+        _ => HttpResponse::err_json(404, "Not Found", "Endpoint not found"),
+    }
+}
+
+fn parse_query_param(query: &str, key: &str) -> Option<String> {
+    for pair in query.split('&') {
+        if let Some((k, v)) = pair.split_once('=') {
+            if k == key {
+                return Some(url_decode(v));
+            }
+        }
+    }
+    None
+}
+
+fn url_decode(s: &str) -> String {
+    let bytes = s.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        } else if bytes[i] == b'+' {
+            out.push(b' ');
+            i += 1;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+pub fn validate_probe_host(raw: &str, allow_private_net: bool) -> Result<String, String> {
+    let host = raw
+        .trim()
+        .trim_start_matches("https://")
+        .trim_start_matches("http://")
+        .split('/')
+        .next()
+        .unwrap_or("")
+        .trim();
+    if host.is_empty() || host.len() > 253 {
+        return Err("Invalid hostname".to_string());
+    }
+    if !host
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+    {
+        return Err("Hostname contains disallowed characters".to_string());
+    }
+    if !allow_private_net {
+        let lower = host.to_ascii_lowercase();
+        if lower == "localhost" || lower.ends_with(".local") || lower.ends_with(".internal") {
+            return Err("Private/local hostnames are disabled in public mode".to_string());
+        }
+        if let Ok(ip) = host.parse::<IpAddr>() {
+            if is_private_ip(ip) {
+                return Err("Private/loopback IP probing is disabled in public mode".to_string());
+            }
+        } else if let Ok(addrs) = (host, 443).to_socket_addrs() {
+            for addr in addrs {
+                if is_private_ip(addr.ip()) {
+                    return Err("Resolved address is private/loopback".to_string());
+                }
+            }
+        }
+    }
+    Ok(host.to_string())
+}
+
+fn is_private_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.octets()[0] == 100 && (v4.octets()[1] & 0xC0) == 64
+        }
+        IpAddr::V6(v6) => v6.is_loopback() || v6.is_unspecified() || (v6.segments()[0] & 0xfe00) == 0xfc00,
+    }
+}
+
+fn handle_probe_api(proto: &str, query: &str, cfg: &ServeConfig) -> HttpResponse {
+    let Some(raw_host) = parse_query_param(query, "host") else {
+        return HttpResponse::err_json(400, "Bad Request", "Missing `host` query parameter");
+    };
+    let default_port = if proto == "ssh" { 22u16 } else { 443u16 };
+    let port = parse_query_param(query, "port")
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(default_port);
+
+    let host = match validate_probe_host(&raw_host, cfg.allow_private_net) {
+        Ok(h) => h,
+        Err(e) => return HttpResponse::err_json(400, "Bad Request", &e),
+    };
+
+    let res = if proto == "ssh" {
+        probe_ssh_endpoint(&host, port, 5)
+    } else {
+        probe_tls_endpoint(&host, port, 5)
+    };
+    HttpResponse::ok_json(&serde_json::to_value(&res).unwrap_or_else(|_| json!({})))
+}
+
+fn handle_badge_tls(query: &str, cfg: &ServeConfig) -> HttpResponse {
+    let Some(raw_host) = parse_query_param(query, "host") else {
+        return HttpResponse::ok_svg(render_svg_badge("PQC TLS", "missing host", "#71717a"));
+    };
+    let port = parse_query_param(query, "port")
+        .and_then(|p| p.parse::<u16>().ok())
+        .unwrap_or(443);
+    let Ok(host) = validate_probe_host(&raw_host, cfg.allow_private_net) else {
+        return HttpResponse::ok_svg(render_svg_badge("PQC TLS", "invalid host", "#71717a"));
+    };
+    let res = probe_tls_endpoint(&host, port, 5);
+    HttpResponse::ok_svg(badge_svg_for_probe(&res))
+}
+
+/// Generate a crisp minimal SVG status shield for README embeds.
+pub fn badge_svg_for_probe(res: &NetworkProbeResult) -> String {
+    let (value, color) = match res.status.as_str() {
+        "hybrid_pqc_standard" => (
+            res.negotiated_group_or_kex
+                .as_deref()
+                .unwrap_or("X25519MLKEM768"),
+            "#15803d",
+        ),
+        "hybrid_pqc_draft_only" => ("Draft Kyber Only", "#b45309"),
+        "middlebox_pqc_drop" => ("Middlebox Drop", "#b91c1c"),
+        "classical_only" | "legacy_tls" => ("Classical Only (HNDL)", "#b91c1c"),
+        _ => ("Unreachable", "#71717a"),
+    };
+    render_svg_badge("PQC TLS", value, color)
+}
+
+pub fn render_svg_badge(label: &str, value: &str, color: &str) -> String {
+    let l_esc = html_escape(label);
+    let v_esc = html_escape(value);
+    let lw = (label.len() * 7 + 16).max(60);
+    let vw = (value.len() * 7 + 18).max(70);
+    let total = lw + vw;
+    let lx = lw / 2;
+    let vx = lw + vw / 2;
+    format!(
+        r##"<svg xmlns="http://www.w3.org/2000/svg" width="{total}" height="22" role="img" aria-label="{l_esc}: {v_esc}">
+  <rect width="{lw}" height="22" rx="4" fill="#18181b"/>
+  <rect x="{lw}" width="{vw}" height="22" rx="4" fill="{color}"/>
+  <rect x="{lw}" width="4" height="22" fill="{color}"/>
+  <g fill="#ffffff" text-anchor="middle" font-family="-apple-system,BlinkMacSystemFont,Segoe UI,Helvetica,Arial,sans-serif" font-size="11" font-weight="600">
+    <text x="{lx}" y="15">{l_esc}</text>
+    <text x="{vx}" y="15">{v_esc}</text>
+  </g>
+</svg>"##
+    )
+}
+
+/// Strictly validate public GitHub repository URLs (`https://github.com/owner/repo`).
+pub fn parse_public_github_url(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim().trim_end_matches('/').trim_end_matches(".git");
+    let rest = trimmed
+        .strip_prefix("https://github.com/")
+        .or_else(|| trimmed.strip_prefix("github.com/"))
+        .ok_or_else(|| "Only public https://github.com/<owner>/<repo> URLs are supported".to_string())?;
+    let parts: Vec<&str> = rest.split('/').collect();
+    if parts.len() != 2 {
+        return Err("Expected https://github.com/<owner>/<repo>".to_string());
+    }
+    let (owner, repo) = (parts[0], parts[1]);
+    let valid_seg = |s: &str| {
+        !s.is_empty()
+            && s.len() <= 100
+            && s != "."
+            && s != ".."
+            && s.chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
+    };
+    if !valid_seg(owner) || !valid_seg(repo) {
+        return Err("Invalid GitHub owner or repository name".to_string());
+    }
+    Ok(format!("https://github.com/{owner}/{repo}.git"))
+}
+
+fn handle_scan_api(body: &[u8], cfg: &ServeConfig) -> HttpResponse {
+    let Ok(req) = serde_json::from_slice::<Value>(body) else {
+        return HttpResponse::err_json(400, "Bad Request", "Expected JSON request body");
+    };
+    let Some(raw_target) = req.get("target").and_then(|v| v.as_str()) else {
+        return HttpResponse::err_json(400, "Bad Request", "Missing `target` field");
+    };
+    let mandate = req
+        .get("mandate")
+        .and_then(|v| v.as_str())
+        .and_then(Mandate::from_str_opt)
+        .unwrap_or(Mandate::NistIr8547);
+
+    let (scan_dir, cleanup_temp, display_target) =
+        if raw_target.starts_with("https://github.com/") || raw_target.starts_with("github.com/") {
+            let repo_url = match parse_public_github_url(raw_target) {
+                Ok(u) => u,
+                Err(e) => return HttpResponse::err_json(400, "Bad Request", &e),
+            };
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let tmp_dir = std::env::temp_dir()
+                .join(format!("pqradar_web_{}_{}", std::process::id(), nanos));
+            let clone_out = Command::new("git")
+                .env("GIT_TERMINAL_PROMPT", "0")
+                .args([
+                    "clone",
+                    "--depth",
+                    "1",
+                    "--single-branch",
+                    "--quiet",
+                    &repo_url,
+                    tmp_dir.to_string_lossy().as_ref(),
+                ])
+                .output();
+            match clone_out {
+                Ok(o) if o.status.success() => (tmp_dir, true, raw_target.trim().to_string()),
+                Ok(o) => {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    return HttpResponse::err_json(
+                        400,
+                        "Bad Request",
+                        &format!(
+                            "Could not clone public repo: {}",
+                            String::from_utf8_lossy(&o.stderr).trim()
+                        ),
+                    );
+                }
+                Err(e) => {
+                    let _ = fs::remove_dir_all(&tmp_dir);
+                    return HttpResponse::err_json(
+                        500,
+                        "Internal Server Error",
+                        &format!("git clone unavailable: {e}"),
+                    );
+                }
+            }
+        } else if cfg.allow_local_scan {
+            (
+                std::path::PathBuf::from(raw_target),
+                false,
+                raw_target.to_string(),
+            )
+        } else {
+            return HttpResponse::err_json(
+                400,
+                "Bad Request",
+                "Provide a public GitHub URL (https://github.com/owner/repo). Local path scanning is disabled unless started with --allow-local-scan.",
+            );
+        };
+
+    let scan_cfg = ScanConfig {
+        target: scan_dir.to_string_lossy().to_string(),
+        mandate,
+        ..ScanConfig::default()
+    };
+    let report_res = run_scan(&scan_cfg);
+    let fixes = generate_fixes(scan_dir.to_string_lossy().as_ref(), false).unwrap_or_default();
+
+    if cleanup_temp {
+        let _ = fs::remove_dir_all(&scan_dir);
+    }
+
+    match report_res {
+        Ok(mut report) => {
+            report.target = display_target;
+            let cbom = render_cyclonedx_cbom(&report);
+            HttpResponse::ok_json(&json!({
+                "report": report,
+                "cbom": cbom,
+                "fixes": fixes
+            }))
+        }
+        Err(e) => HttpResponse::err_json(400, "Bad Request", &e),
+    }
+}
+
+/// Clean, minimal, non-AI Swiss-editorial single-page web interface for `pqradar serve`.
+pub fn render_web_ui(allow_local_scan: bool) -> String {
+    let repo_placeholder = if allow_local_scan {
+        "https://github.com/owner/repo or /path/to/local/project"
+    } else {
+        "https://github.com/owner/repo"
+    };
+    format!(
+        r##"<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>PQC Radar — Post-Quantum Readiness Checker</title>
+<style>
+  :root {{
+    --bg: #fafafa;
+    --surface: #ffffff;
+    --subtle: #f4f4f5;
+    --border: #e4e4e7;
+    --ink: #18181b;
+    --muted: #71717a;
+    --ok: #15803d;
+    --ok-bg: #f0fdf4;
+    --warn: #b45309;
+    --warn-bg: #fffbeb;
+    --bad: #b91c1c;
+    --bad-bg: #fef2f2;
+  }}
+  * {{ box-sizing: border-box; }}
+  body {{
+    margin: 0;
+    background: var(--bg);
+    color: var(--ink);
+    font-family: -apple-system, BlinkMacSystemFont, "Inter", "Segoe UI", Helvetica, Arial, sans-serif;
+    font-size: 14px;
+    line-height: 1.55;
+    -webkit-font-smoothing: antialiased;
+  }}
+  .wrap {{ max-width: 920px; margin: 0 auto; padding: 40px 20px 80px; }}
+  nav {{
+    display: flex; justify-content: space-between; align-items: center;
+    padding-bottom: 20px; border-bottom: 1px solid var(--border); margin-bottom: 36px;
+  }}
+  .brand {{ font-size: 16px; font-weight: 600; letter-spacing: -0.02em; }}
+  .brand span {{ color: var(--muted); font-weight: 400; font-size: 13px; margin-left: 6px; }}
+  .nav-links {{ display: flex; gap: 16px; font-size: 13px; }}
+  .nav-links a {{ color: var(--muted); text-decoration: none; }}
+  .nav-links a:hover {{ color: var(--ink); }}
+  .hero h1 {{ margin: 0; font-size: 28px; font-weight: 600; letter-spacing: -0.03em; line-height: 1.25; }}
+  .hero p {{ margin: 8px 0 24px; color: var(--muted); font-size: 15px; max-width: 620px; }}
+  .tabs {{
+    display: inline-flex; background: var(--subtle); padding: 3px; border-radius: 8px;
+    border: 1px solid var(--border); margin-bottom: 18px;
+  }}
+  .tab {{
+    border: none; background: transparent; color: var(--muted); padding: 7px 14px;
+    border-radius: 6px; font-size: 13px; font-weight: 500; cursor: pointer;
+  }}
+  .tab.active {{ background: var(--surface); color: var(--ink); box-shadow: 0 1px 2px rgba(0,0,0,0.05); }}
+  .card {{
+    background: var(--surface); border: 1px solid var(--border); border-radius: 10px; padding: 20px;
+  }}
+  .input-row {{ display: flex; gap: 8px; flex-wrap: wrap; }}
+  input[type=text], select {{
+    background: var(--surface); color: var(--ink); border: 1px solid var(--border);
+    padding: 10px 12px; border-radius: 7px; font-size: 14px;
+  }}
+  input[type=text] {{ flex: 1; min-width: 240px; }}
+  input[type=text]:focus, select:focus {{ outline: 2px solid #d4d4d8; outline-offset: 1px; }}
+  button.primary {{
+    background: var(--ink); color: #ffffff; border: 1px solid var(--ink);
+    padding: 10px 18px; border-radius: 7px; font-size: 14px; font-weight: 500; cursor: pointer;
+  }}
+  button.primary:hover {{ opacity: 0.9; }}
+  button.primary:disabled {{ opacity: 0.5; cursor: wait; }}
+  button.secondary {{
+    background: var(--surface); color: var(--ink); border: 1px solid var(--border);
+    padding: 7px 12px; border-radius: 6px; font-size: 12px; font-weight: 500; cursor: pointer;
+  }}
+  button.secondary:hover {{ background: var(--subtle); }}
+  .examples {{ margin-top: 10px; font-size: 12px; color: var(--muted); display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }}
+  .chip {{
+    border: 1px solid var(--border); background: var(--subtle); color: var(--ink);
+    border-radius: 999px; padding: 2px 9px; font-size: 12px; cursor: pointer;
+  }}
+  .chip:hover {{ background: #e4e4e7; }}
+  .panel {{ display: none; }}
+  .panel.active {{ display: block; }}
+  .result {{ margin-top: 20px; }}
+  .status-banner {{
+    padding: 14px 16px; border-radius: 8px; border: 1px solid var(--border);
+    margin-bottom: 14px; display: flex; justify-content: space-between; align-items: center; gap: 12px; flex-wrap: wrap;
+  }}
+  .status-banner.ok {{ background: var(--ok-bg); border-color: #bbf7d0; color: var(--ok); }}
+  .status-banner.warn {{ background: var(--warn-bg); border-color: #fde68a; color: var(--warn); }}
+  .status-banner.bad {{ background: var(--bad-bg); border-color: #fecaca; color: var(--bad); }}
+  .kv-list {{ display: grid; gap: 10px; }}
+  .kv {{
+    display: grid; grid-template-columns: 165px 1fr; gap: 12px; padding: 10px 0;
+    border-bottom: 1px solid var(--border); font-size: 13px;
+  }}
+  .kv:last-child {{ border-bottom: none; }}
+  .kv .k {{ color: var(--muted); font-weight: 500; }}
+  .metrics {{ display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; margin-bottom: 16px; }}
+  .metric {{ background: var(--subtle); border: 1px solid var(--border); border-radius: 8px; padding: 12px 14px; }}
+  .metric .ml {{ font-size: 12px; color: var(--muted); }}
+  .metric .mv {{ font-size: 24px; font-weight: 600; margin-top: 2px; letter-spacing: -0.02em; }}
+  table {{ width: 100%; border-collapse: collapse; font-size: 13px; margin-top: 8px; }}
+  th, td {{ text-align: left; padding: 9px 8px; border-bottom: 1px solid var(--border); vertical-align: top; }}
+  th {{ color: var(--muted); font-size: 12px; font-weight: 500; }}
+  .pill {{ display: inline-block; padding: 2px 7px; border-radius: 4px; font-size: 11px; font-weight: 600; }}
+  .sev-critical {{ background: var(--bad-bg); color: var(--bad); }}
+  .sev-high {{ background: #fff7ed; color: #c2410c; }}
+  .sev-medium {{ background: var(--warn-bg); color: var(--warn); }}
+  .sev-low {{ background: #eff6ff; color: #1d4ed8; }}
+  .sev-info {{ background: var(--ok-bg); color: var(--ok); }}
+  code {{ font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, monospace; font-size: 12px; }}
+  pre {{ background: var(--subtle); border: 1px solid var(--border); padding: 10px 12px; border-radius: 6px; overflow-x: auto; font-size: 12px; }}
+  footer {{
+    margin-top: 56px; padding-top: 18px; border-top: 1px solid var(--border);
+    display: flex; justify-content: space-between; flex-wrap: wrap; gap: 10px;
+    font-size: 12px; color: var(--muted);
+  }}
+  footer a {{ color: var(--ink); text-decoration: none; }}
+  footer a:hover {{ text-decoration: underline; }}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <nav>
+    <div class="brand">PQC Radar <span>v{version}</span></div>
+    <div class="nav-links">
+      <a href="https://github.com/regitxx/pqradar" target="_blank" rel="noopener">GitHub</a>
+      <a href="https://github.com/regitxx/pqradar/blob/main/COMMERCIAL-LICENSE.md" target="_blank" rel="noopener">Enterprise</a>
+    </div>
+  </nav>
+
+  <section class="hero">
+    <h1>Is your encryption ready for post-quantum?</h1>
+    <p>Check live websites and SSH servers for NIST FIPS 203 hybrid key exchange, inspect live certificates, or scan a repository for quantum-vulnerable code and configs.</p>
+  </section>
+
+  <div class="tabs" role="tablist">
+    <button class="tab active" id="tab-net" onclick="switchTab('net')">Website / Server</button>
+    <button class="tab" id="tab-repo" onclick="switchTab('repo')">Codebase / GitHub Repo</button>
+  </div>
+
+  <div id="panel-net" class="panel active">
+    <div class="card">
+      <div class="input-row">
+        <input id="host-input" type="text" placeholder="cloudflare.com" value="cloudflare.com" onkeydown="if(event.key==='Enter') runProbe()" />
+        <select id="proto-select">
+          <option value="tls">HTTPS / TLS (443)</option>
+          <option value="ssh">SSH (22)</option>
+        </select>
+        <button id="probe-btn" class="primary" onclick="runProbe()">Check</button>
+      </div>
+      <div class="examples">
+        <span>Try:</span>
+        <button class="chip" onclick="quickProbe('cloudflare.com','tls')">cloudflare.com</button>
+        <button class="chip" onclick="quickProbe('google.com','tls')">google.com</button>
+        <button class="chip" onclick="quickProbe('github.com','ssh')">github.com (SSH)</button>
+      </div>
+    </div>
+    <div id="probe-result" class="result"></div>
+  </div>
+
+  <div id="panel-repo" class="panel">
+    <div class="card">
+      <div class="input-row">
+        <input id="repo-input" type="text" placeholder="{repo_placeholder}" onkeydown="if(event.key==='Enter') runScan()" />
+        <select id="mandate-select">
+          <option value="nist-ir-8547">NIST IR 8547</option>
+          <option value="cnsa-2.0">NSA CNSA 2.0</option>
+          <option value="web3-pq">Web3 / Blockchain</option>
+          <option value="all">All Mandates</option>
+        </select>
+        <button id="scan-btn" class="primary" onclick="runScan()">Scan</button>
+      </div>
+      <div class="examples">
+        <span>Generates CycloneDX 1.6 CBOM, Mosca HNDL assessment, and automated config diffs.</span>
+      </div>
+    </div>
+    <div id="scan-result" class="result"></div>
+  </div>
+
+  <footer>
+    <span>Free &amp; Open Source under AGPL-3.0 &middot; Built in Rust</span>
+    <span>Commercial / Enterprise fleet license available on <a href="https://github.com/regitxx/pqradar/blob/main/COMMERCIAL-LICENSE.md" target="_blank" rel="noopener">GitHub</a></span>
+  </footer>
+</div>
+
+<script>
+let lastCbom = null;
+let lastReport = null;
+
+function esc(s) {{
+  return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}}
+
+function switchTab(which) {{
+  document.getElementById('tab-net').classList.toggle('active', which === 'net');
+  document.getElementById('tab-repo').classList.toggle('active', which === 'repo');
+  document.getElementById('panel-net').classList.toggle('active', which === 'net');
+  document.getElementById('panel-repo').classList.toggle('active', which === 'repo');
+}}
+
+function quickProbe(host, proto) {{
+  document.getElementById('host-input').value = host;
+  document.getElementById('proto-select').value = proto;
+  runProbe();
+}}
+
+async function runProbe() {{
+  const raw = document.getElementById('host-input').value.trim();
+  const proto = document.getElementById('proto-select').value;
+  if (!raw) return;
+  let host = raw, port = proto === 'ssh' ? 22 : 443;
+  const clean = raw.replace(/^https?:\/\//, '').split('/')[0];
+  if (clean.includes(':')) {{
+    const [h, p] = clean.split(':');
+    host = h;
+    if (!isNaN(Number(p))) port = Number(p);
+  }} else {{
+    host = clean;
+  }}
+
+  const btn = document.getElementById('probe-btn');
+  const out = document.getElementById('probe-result');
+  btn.disabled = true;
+  out.innerHTML = '<div class="card" style="color:var(--muted)">Running live wire probe...</div>';
+
+  try {{
+    const res = await fetch(`/api/probe/${{proto}}?host=${{encodeURIComponent(host)}}&port=${{port}}`);
+    const data = await res.json();
+    if (!res.ok) {{
+      out.innerHTML = `<div class="card" style="color:var(--bad)">${{esc(data.error || 'Probe failed')}}</div>`;
+      return;
+    }}
+    const cls = data.pqc_protected ? 'ok' : (data.status === 'hybrid_pqc_draft_only' ? 'warn' : 'bad');
+    const headline = data.pqc_protected
+      ? 'Protected against Harvest-Now-Decrypt-Later'
+      : (data.middlebox_drop_detected ? 'Firewall / Middlebox is dropping PQC handshakes' : 'Vulnerable — classical key exchange only');
+
+    let certHtml = '';
+    if (data.cert_metadata) {{
+      const c = data.cert_metadata;
+      const bitSuffix = (c.public_key_bits && !String(c.public_key_algorithm).includes(String(c.public_key_bits))) ? ('-' + c.public_key_bits) : '';
+      certHtml = `
+        <div class="kv">
+          <div class="k">Live Certificate</div>
+          <div><strong>${{esc(c.public_key_algorithm)}}${{bitSuffix}}</strong> (sig: ${{esc(c.signature_algorithm)}}) &middot; expires <code>${{esc(c.not_after || 'unknown')}}</code>${{c.expires_after_2030 ? ' <span class="pill sev-critical">Expires &ge; 2030</span>' : ''}}<br><span style="color:var(--muted)">${{esc(c.subject)}} &middot; Issuer: ${{esc(c.issuer)}}</span></div>
+        </div>`;
+    }}
+
+    const badgeUrl = `${{location.origin}}/badge/tls?host=${{encodeURIComponent(host)}}&port=${{port}}`;
+    const badgeBlock = proto === 'tls' ? `
+      <div class="kv">
+        <div class="k">README Badge</div>
+        <div>
+          <img src="/badge/tls?host=${{encodeURIComponent(host)}}&port=${{port}}" alt="PQC TLS Badge" style="vertical-align:middle;margin-right:8px;" />
+          <button class="secondary" onclick="navigator.clipboard.writeText('![PQC TLS](${{badgeUrl}})')">Copy Markdown</button>
+        </div>
+      </div>` : '';
+
+    out.innerHTML = `
+      <div class="card">
+        <div class="status-banner ${{cls}}">
+          <div><strong>${{esc(headline)}}</strong></div>
+          <div><code>${{esc(data.host)}}:${{data.port}}</code> &middot; ${{data.latency_ms}} ms</div>
+        </div>
+        <div class="kv-list">
+          <div class="kv"><div class="k">Protocol</div><div>${{esc(data.negotiated_version || data.protocol.toUpperCase())}}${{data.server_banner ? ` &middot; <code>${{esc(data.server_banner)}}</code>` : ''}}</div></div>
+          <div class="kv"><div class="k">Key Exchange</div><div><strong>${{esc(data.negotiated_group_or_kex || 'None')}}</strong> ${{data.negotiated_group_codepoint ? `<code>(${{esc(data.negotiated_group_codepoint)}})</code>` : ''}}</div></div>
+          ${{certHtml}}
+          <div class="kv"><div class="k">Middlebox Check</div><div>${{data.middlebox_drop_detected ? '<strong style="color:var(--bad)">Failed — >1.2 KB PQC ClientHello dropped</strong>' : 'Clean — no packet drop detected'}}</div></div>
+          <div class="kv"><div class="k">Diagnosis</div><div>${{esc(data.diagnosis)}}</div></div>
+          <div class="kv"><div class="k">Next Step</div><div>${{esc(data.recommendation)}}</div></div>
+          ${{badgeBlock}}
+        </div>
+      </div>`;
+  }} catch (e) {{
+    out.innerHTML = `<div class="card" style="color:var(--bad)">Request failed: ${{esc(e.message)}}</div>`;
+  }} finally {{
+    btn.disabled = false;
+  }}
+}}
+
+async function runScan() {{
+  const target = document.getElementById('repo-input').value.trim();
+  const mandate = document.getElementById('mandate-select').value;
+  if (!target) return;
+
+  const btn = document.getElementById('scan-btn');
+  const out = document.getElementById('scan-result');
+  btn.disabled = true;
+  out.innerHTML = '<div class="card" style="color:var(--muted)">Scanning repository...</div>';
+
+  try {{
+    const res = await fetch('/api/scan', {{
+      method: 'POST',
+      headers: {{ 'Content-Type': 'application/json' }},
+      body: JSON.stringify({{ target, mandate }})
+    }});
+    const data = await res.json();
+    if (!res.ok) {{
+      out.innerHTML = `<div class="card" style="color:var(--bad)">${{esc(data.error || 'Scan failed')}}</div>`;
+      return;
+    }}
+    const r = data.report;
+    const s = r.summary;
+    lastReport = r;
+    lastCbom = data.cbom;
+
+    const rows = r.findings.slice(0, 100).map(f => `
+      <tr>
+        <td><span class="pill sev-${{f.severity}}">${{esc(f.severity.toUpperCase())}}</span></td>
+        <td><strong>${{esc(f.algorithm)}}</strong>${{f.key_bits ? '-' + f.key_bits : ''}}</td>
+        <td><code>${{esc(f.file_path)}}${{f.line ? ':' + f.line : ''}}</code></td>
+        <td>${{esc(f.symbol_or_context)}}<div style="color:var(--muted);font-size:12px;">Fix: ${{esc(f.recommended_replacement)}}</div></td>
+      </tr>
+    `).join('') || '<tr><td colspan="4" style="color:var(--ok)">No quantum-vulnerable assets found.</td></tr>';
+
+    const fixHtml = (data.fixes && data.fixes.length) ? `
+      <h3 style="font-size:14px;margin:20px 0 8px;">Auto-Fix Config Diffs (${{data.fixes.length}} file(s))</h3>
+      ${{data.fixes.map(fx => `<div style="margin-bottom:10px;"><div style="font-size:12px;color:var(--muted);">${{esc(fx.summary)}}</div><pre><code>${{esc(fx.unified_diff)}}</code></pre></div>`).join('')}}
+    ` : '';
+
+    out.innerHTML = `
+      <div class="card">
+        <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;margin-bottom:14px;">
+          <div><strong>${{esc(r.target)}}</strong> <span style="color:var(--muted);font-size:12px;">(${{r.files_scanned}} files in ${{r.scan_duration_ms}} ms)</span></div>
+          <div style="display:flex;gap:8px;">
+            <button class="secondary" onclick="downloadObj(lastCbom,'pqradar-cbom-1.6.json')">Export CBOM 1.6</button>
+            <button class="secondary" onclick="downloadObj(lastReport,'pqradar-report.json')">Export JSON</button>
+          </div>
+        </div>
+        <div class="metrics">
+          <div class="metric"><div class="ml">Grade</div><div class="mv">${{esc(s.grade)}} (${{s.readiness_score}}/100)</div></div>
+          <div class="metric"><div class="ml">HNDL Risk</div><div class="mv">${{s.hndl_risk_score}}/100</div></div>
+          <div class="metric"><div class="ml">Crypto-Agility</div><div class="mv">${{s.crypto_agility_score}}/100</div></div>
+          <div class="metric"><div class="ml">Vulnerable / Safe</div><div class="mv">${{s.vulnerable_assets}} / ${{s.quantum_safe_assets}}</div></div>
+        </div>
+        <div class="status-banner ${{s.mosca.overdue ? 'bad' : 'ok'}}">
+          <div>${{esc(s.mosca.verdict)}}</div>
+        </div>
+        <div style="overflow-x:auto;">
+          <table>
+            <thead><tr><th>Severity</th><th>Algorithm</th><th>Location</th><th>Details</th></tr></thead>
+            <tbody>${{rows}}</tbody>
+          </table>
+        </div>
+        ${{fixHtml}}
+      </div>`;
+  }} catch (e) {{
+    out.innerHTML = `<div class="card" style="color:var(--bad)">Scan failed: ${{esc(e.message)}}</div>`;
+  }} finally {{
+    btn.disabled = false;
+  }}
+}}
+
+function downloadObj(obj, filename) {{
+  const blob = new Blob([JSON.stringify(obj, null, 2)], {{ type: 'application/json' }});
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = filename;
+  a.click();
+}}
+</script>
+</body>
+</html>
+"##,
+        version = env!("CARGO_PKG_VERSION"),
+        repo_placeholder = repo_placeholder
+    )
+}
