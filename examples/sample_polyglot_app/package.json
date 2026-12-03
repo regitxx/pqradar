@@ -1,0 +1,9 @@
+{
+  "name": "sample-polyglot-app",
+  "version": "1.0.0",
+  "dependencies": {
+    "ethers": "^6.13.0",
+    "jsonwebtoken": "^9.0.2",
+    "@noble/post-quantum": "^0.4.0"
+  }
+}

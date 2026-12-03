@@ -1,0 +1,34 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test-and-build:
+    runs-on: ${{ matrix.os }}
+    strategy:
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Run unit & integration tests
+        run: cargo test --verbose
+      - name: Build release binary
+        run: cargo build --release
+      - name: Smoke-test CycloneDX 1.6 CBOM & SARIF generation
+        run: |
+          ./target/release/pqradar scan ./examples/sample_polyglot_app --format cbom -o cbom.json
+          ./target/release/pqradar scan ./examples/sample_polyglot_app --format sarif -o pqradar.sarif
+          ./target/release/pqradar scan ./examples/sample_polyglot_app --format html -o dashboard.html
+      - name: Upload sample artifacts
+        if: matrix.os == 'ubuntu-latest'
+        uses: actions/upload-artifact@v4
+        with:
+          name: pqradar-sample-reports
+          path: |
+            cbom.json
+            pqradar.sarif
+            dashboard.html
