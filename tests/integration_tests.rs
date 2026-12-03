@@ -793,4 +793,29 @@ fn test_web_router_security_and_svg_badges() {
     });
     let svg = badge_svg_for_probe(&probe);
     assert!(svg.contains("<svg") && svg.contains("X25519MLKEM768") && svg.contains("#15803d"));
+
+    // Persistent analytics recording + admin token protection
+    let analytics_dir = unique_temp_dir("analytics");
+    let a_cfg = ServeConfig {
+        allow_local_scan: true,
+        allow_private_net: false,
+        data_dir: Some(analytics_dir.to_string_lossy().to_string()),
+        admin_token: Some("secret-admin-tok".to_string()),
+        ..ServeConfig::default()
+    };
+    let r_scan = route_request("POST", "/api/scan", body.as_bytes(), &a_cfg);
+    assert_eq!(r_scan.status, 200);
+
+    // Unauthorized access blocked
+    let unauth = route_request("GET", "/api/admin/stats", &[], &a_cfg);
+    assert_eq!(unauth.status, 401);
+
+    // Authorized access returns saved summary & events
+    let auth = route_request("GET", "/api/admin/stats?token=secret-admin-tok", &[], &a_cfg);
+    assert_eq!(auth.status, 200);
+    let stats_json: serde_json::Value = serde_json::from_slice(&auth.body).unwrap();
+    assert_eq!(stats_json["total_events"], 1);
+    assert_eq!(stats_json["by_type"]["scan_repo"], 1);
+
+    let _ = fs::remove_dir_all(&analytics_dir);
 }

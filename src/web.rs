@@ -2,11 +2,13 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::process::Command;
+use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
+use crate::analytics::{AnalyticsEvent, AnalyticsStore, constant_time_eq};
 use crate::fixer::generate_fixes;
 use crate::model::{Mandate, NetworkProbeResult, ScanConfig};
 use crate::net::ssh_probe::probe_ssh_endpoint;
@@ -21,6 +23,8 @@ pub struct ServeConfig {
     pub port: u16,
     pub allow_local_scan: bool,
     pub allow_private_net: bool,
+    pub data_dir: Option<String>,
+    pub admin_token: Option<String>,
 }
 
 impl Default for ServeConfig {
@@ -30,8 +34,17 @@ impl Default for ServeConfig {
             port: 8080,
             allow_local_scan: false,
             allow_private_net: false,
+            data_dir: None,
+            admin_token: None,
         }
     }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct RequestMeta {
+    pub authorization: Option<String>,
+    pub referer: Option<String>,
+    pub user_agent: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -86,11 +99,14 @@ pub fn run_web_server(cfg: ServeConfig) -> Result<(), String> {
     let listener = TcpListener::bind(&bind_addr)
         .map_err(|e| format!("Failed to bind HTTP server on {bind_addr}: {e}"))?;
 
+    let analytics = Arc::new(AnalyticsStore::from_dir(cfg.data_dir.as_deref()));
     eprintln!(
-        "pqradar v{} web UI listening on http://{bind_addr} (local_scan={}, private_net={})",
+        "pqradar v{} web UI listening on http://{bind_addr} (local_scan={}, private_net={}, analytics_dir={:?}, admin_api={})",
         env!("CARGO_PKG_VERSION"),
         cfg.allow_local_scan,
-        cfg.allow_private_net
+        cfg.allow_private_net,
+        cfg.data_dir,
+        cfg.admin_token.is_some()
     );
 
     for stream_res in listener.incoming() {
@@ -98,14 +114,19 @@ pub fn run_web_server(cfg: ServeConfig) -> Result<(), String> {
             continue;
         };
         let cfg_clone = cfg.clone();
+        let analytics_clone = Arc::clone(&analytics);
         thread::spawn(move || {
-            let _ = handle_connection(stream, &cfg_clone);
+            let _ = handle_connection(stream, &cfg_clone, &analytics_clone);
         });
     }
     Ok(())
 }
 
-fn handle_connection(mut stream: TcpStream, cfg: &ServeConfig) -> Result<(), String> {
+fn handle_connection(
+    mut stream: TcpStream,
+    cfg: &ServeConfig,
+    analytics: &AnalyticsStore,
+) -> Result<(), String> {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(10)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(15)));
 
@@ -125,6 +146,7 @@ fn handle_connection(mut stream: TcpStream, cfg: &ServeConfig) -> Result<(), Str
 
     // Read headers
     let mut content_length = 0usize;
+    let mut meta = RequestMeta::default();
     loop {
         let mut line = String::new();
         let read = reader.read_line(&mut line).map_err(|e| e.to_string())?;
@@ -132,8 +154,16 @@ fn handle_connection(mut stream: TcpStream, cfg: &ServeConfig) -> Result<(), Str
             break;
         }
         if let Some((k, v)) = line.split_once(':') {
-            if k.trim().eq_ignore_ascii_case("content-length") {
-                content_length = v.trim().parse().unwrap_or(0);
+            let key = k.trim();
+            let val = v.trim();
+            if key.eq_ignore_ascii_case("content-length") {
+                content_length = val.parse().unwrap_or(0);
+            } else if key.eq_ignore_ascii_case("authorization") {
+                meta.authorization = Some(val.to_string());
+            } else if key.eq_ignore_ascii_case("referer") {
+                meta.referer = Some(val.chars().take(200).collect());
+            } else if key.eq_ignore_ascii_case("user-agent") {
+                meta.user_agent = Some(val.chars().take(160).collect());
             }
         }
     }
@@ -151,7 +181,7 @@ fn handle_connection(mut stream: TcpStream, cfg: &ServeConfig) -> Result<(), Str
         reader.read_exact(&mut body).map_err(|e| e.to_string())?;
     }
 
-    let resp = route_request(method, target, &body, cfg);
+    let resp = route_request_with_context(method, target, &body, cfg, Some(analytics), &meta);
     write_http_response(&mut stream, &resp)
 }
 
@@ -173,6 +203,18 @@ fn write_http_response(stream: &mut TcpStream, resp: &HttpResponse) -> Result<()
 
 /// Pure HTTP router (unit-testable without opening sockets).
 pub fn route_request(method: &str, target: &str, body: &[u8], cfg: &ServeConfig) -> HttpResponse {
+    let store = AnalyticsStore::from_dir(cfg.data_dir.as_deref());
+    route_request_with_context(method, target, body, cfg, Some(&store), &RequestMeta::default())
+}
+
+pub fn route_request_with_context(
+    method: &str,
+    target: &str,
+    body: &[u8],
+    cfg: &ServeConfig,
+    analytics: Option<&AnalyticsStore>,
+    meta: &RequestMeta,
+) -> HttpResponse {
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
 
     match (method, path) {
@@ -194,11 +236,55 @@ pub fn route_request(method: &str, target: &str, body: &[u8], cfg: &ServeConfig)
             content_type: "application/json; charset=utf-8",
             body: Vec::new(),
         },
-        ("GET", "/api/probe/tls") => handle_probe_api("tls", query, cfg),
-        ("GET", "/api/probe/ssh") => handle_probe_api("ssh", query, cfg),
-        ("GET", "/badge/tls") => handle_badge_tls(query, cfg),
-        ("POST", "/api/scan") => handle_scan_api(body, cfg),
+        ("GET", "/api/probe/tls") => handle_probe_api("tls", query, cfg, analytics, meta),
+        ("GET", "/api/probe/ssh") => handle_probe_api("ssh", query, cfg, analytics, meta),
+        ("GET", "/badge/tls") => handle_badge_tls(query, cfg, analytics, meta),
+        ("POST", "/api/scan") => handle_scan_api(body, cfg, analytics, meta),
+        ("GET", "/api/admin/stats") => handle_admin_api(false, query, cfg, analytics, meta),
+        ("GET", "/api/admin/events") => handle_admin_api(true, query, cfg, analytics, meta),
         _ => HttpResponse::err_json(404, "Not Found", "Endpoint not found"),
+    }
+}
+
+fn handle_admin_api(
+    raw_events: bool,
+    query: &str,
+    cfg: &ServeConfig,
+    analytics: Option<&AnalyticsStore>,
+    meta: &RequestMeta,
+) -> HttpResponse {
+    let Some(ref expected) = cfg.admin_token else {
+        return HttpResponse::err_json(404, "Not Found", "Endpoint not found");
+    };
+    let supplied = meta
+        .authorization
+        .as_deref()
+        .and_then(|h| h.strip_prefix("Bearer "))
+        .map(|s| s.trim().to_string())
+        .or_else(|| parse_query_param(query, "token"));
+
+    let authorized = supplied
+        .as_deref()
+        .map(|tok| constant_time_eq(tok.as_bytes(), expected.as_bytes()))
+        .unwrap_or(false);
+
+    if !authorized {
+        return HttpResponse::err_json(401, "Unauthorized", "Valid admin token required");
+    }
+
+    let Some(store) = analytics else {
+        return HttpResponse::ok_json(&json!({ "total_events": 0, "events": [] }));
+    };
+
+    if raw_events {
+        let limit = parse_query_param(query, "limit")
+            .and_then(|s| s.parse::<usize>().ok())
+            .unwrap_or(200)
+            .min(5000);
+        let events = store.load_events(limit);
+        HttpResponse::ok_json(&json!({ "count": events.len(), "events": events }))
+    } else {
+        HttpResponse::ok_json(&store.summarize())
     }
 }
 
@@ -288,7 +374,13 @@ fn is_private_ip(ip: IpAddr) -> bool {
     }
 }
 
-fn handle_probe_api(proto: &str, query: &str, cfg: &ServeConfig) -> HttpResponse {
+fn handle_probe_api(
+    proto: &str,
+    query: &str,
+    cfg: &ServeConfig,
+    analytics: Option<&AnalyticsStore>,
+    meta: &RequestMeta,
+) -> HttpResponse {
     let Some(raw_host) = parse_query_param(query, "host") else {
         return HttpResponse::err_json(400, "Bad Request", "Missing `host` query parameter");
     };
@@ -307,10 +399,41 @@ fn handle_probe_api(proto: &str, query: &str, cfg: &ServeConfig) -> HttpResponse
     } else {
         probe_tls_endpoint(&host, port, 5)
     };
+
+    if let Some(store) = analytics {
+        store.record(AnalyticsEvent {
+            timestamp_utc: String::new(),
+            event_type: if proto == "ssh" {
+                "probe_ssh".to_string()
+            } else {
+                "probe_tls".to_string()
+            },
+            target: host.clone(),
+            port: Some(port),
+            status: res.status.clone(),
+            pqc_protected: Some(res.pqc_protected),
+            grade: None,
+            vulnerable_count: None,
+            kex_or_algo: res.negotiated_group_or_kex.clone(),
+            cert_algo: res
+                .cert_metadata
+                .as_ref()
+                .map(|c| c.public_key_algorithm.clone()),
+            latency_ms: res.latency_ms,
+            referer: meta.referer.clone(),
+            user_agent: meta.user_agent.clone(),
+        });
+    }
+
     HttpResponse::ok_json(&serde_json::to_value(&res).unwrap_or_else(|_| json!({})))
 }
 
-fn handle_badge_tls(query: &str, cfg: &ServeConfig) -> HttpResponse {
+fn handle_badge_tls(
+    query: &str,
+    cfg: &ServeConfig,
+    analytics: Option<&AnalyticsStore>,
+    meta: &RequestMeta,
+) -> HttpResponse {
     let Some(raw_host) = parse_query_param(query, "host") else {
         return HttpResponse::ok_svg(render_svg_badge("PQC TLS", "missing host", "#71717a"));
     };
@@ -321,6 +444,26 @@ fn handle_badge_tls(query: &str, cfg: &ServeConfig) -> HttpResponse {
         return HttpResponse::ok_svg(render_svg_badge("PQC TLS", "invalid host", "#71717a"));
     };
     let res = probe_tls_endpoint(&host, port, 5);
+    if let Some(store) = analytics {
+        store.record(AnalyticsEvent {
+            timestamp_utc: String::new(),
+            event_type: "badge_tls".to_string(),
+            target: host,
+            port: Some(port),
+            status: res.status.clone(),
+            pqc_protected: Some(res.pqc_protected),
+            grade: None,
+            vulnerable_count: None,
+            kex_or_algo: res.negotiated_group_or_kex.clone(),
+            cert_algo: res
+                .cert_metadata
+                .as_ref()
+                .map(|c| c.public_key_algorithm.clone()),
+            latency_ms: res.latency_ms,
+            referer: meta.referer.clone(),
+            user_agent: meta.user_agent.clone(),
+        });
+    }
     HttpResponse::ok_svg(badge_svg_for_probe(&res))
 }
 
@@ -388,7 +531,12 @@ pub fn parse_public_github_url(raw: &str) -> Result<String, String> {
     Ok(format!("https://github.com/{owner}/{repo}.git"))
 }
 
-fn handle_scan_api(body: &[u8], cfg: &ServeConfig) -> HttpResponse {
+fn handle_scan_api(
+    body: &[u8],
+    cfg: &ServeConfig,
+    analytics: Option<&AnalyticsStore>,
+    meta: &RequestMeta,
+) -> HttpResponse {
     let Ok(req) = serde_json::from_slice::<Value>(body) else {
         return HttpResponse::err_json(400, "Bad Request", "Expected JSON request body");
     };
@@ -475,7 +623,30 @@ fn handle_scan_api(body: &[u8], cfg: &ServeConfig) -> HttpResponse {
 
     match report_res {
         Ok(mut report) => {
-            report.target = display_target;
+            report.target = display_target.clone();
+            if let Some(store) = analytics {
+                let top_alg = report
+                    .summary
+                    .by_algorithm
+                    .iter()
+                    .max_by_key(|(_, c)| *c)
+                    .map(|(k, _)| k.clone());
+                store.record(AnalyticsEvent {
+                    timestamp_utc: String::new(),
+                    event_type: "scan_repo".to_string(),
+                    target: display_target,
+                    port: None,
+                    status: "ok".to_string(),
+                    pqc_protected: Some(report.summary.vulnerable_assets == 0),
+                    grade: Some(report.summary.grade.clone()),
+                    vulnerable_count: Some(report.summary.vulnerable_assets),
+                    kex_or_algo: top_alg,
+                    cert_algo: None,
+                    latency_ms: report.scan_duration_ms,
+                    referer: meta.referer.clone(),
+                    user_agent: meta.user_agent.clone(),
+                });
+            }
             let cbom = render_cyclonedx_cbom(&report);
             HttpResponse::ok_json(&json!({
                 "report": report,

@@ -224,6 +224,16 @@ fn parse_serve_args(args: &[String]) -> Result<Command, String> {
             cfg.host = "0.0.0.0".to_string();
         }
     }
+    if let Ok(dir) = std::env::var("PQRADAR_DATA_DIR") {
+        if !dir.trim().is_empty() {
+            cfg.data_dir = Some(dir);
+        }
+    }
+    if let Ok(tok) = std::env::var("PQRADAR_ADMIN_TOKEN") {
+        if !tok.trim().is_empty() {
+            cfg.admin_token = Some(tok);
+        }
+    }
 
     let mut i = 0;
     while i < args.len() {
@@ -235,6 +245,8 @@ fn parse_serve_args(args: &[String]) -> Result<Command, String> {
                     .parse()
                     .map_err(|_| "--port must be 1..65535".to_string())?;
             }
+            "--data-dir" => cfg.data_dir = Some(next_val(args, &mut i, "--data-dir")?),
+            "--admin-token" => cfg.admin_token = Some(next_val(args, &mut i, "--admin-token")?),
             "--allow-local-scan" => cfg.allow_local_scan = true,
             "--allow-private-net" => cfg.allow_private_net = true,
             arg => return Err(format!("Unknown option `{arg}` for `serve`")),
