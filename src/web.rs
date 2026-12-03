@@ -177,11 +177,23 @@ pub fn route_request(method: &str, target: &str, body: &[u8], cfg: &ServeConfig)
 
     match (method, path) {
         ("GET", "/") => HttpResponse::ok_html(render_web_ui(cfg.allow_local_scan)),
+        ("HEAD", "/") => HttpResponse {
+            status: 200,
+            status_text: "OK",
+            content_type: "text/html; charset=utf-8",
+            body: Vec::new(),
+        },
         ("GET", "/health") => HttpResponse::ok_json(&json!({
             "status": "ok",
             "tool": "pqradar",
             "version": env!("CARGO_PKG_VERSION")
         })),
+        ("HEAD", "/health") => HttpResponse {
+            status: 200,
+            status_text: "OK",
+            content_type: "application/json; charset=utf-8",
+            body: Vec::new(),
+        },
         ("GET", "/api/probe/tls") => handle_probe_api("tls", query, cfg),
         ("GET", "/api/probe/ssh") => handle_probe_api("ssh", query, cfg),
         ("GET", "/badge/tls") => handle_badge_tls(query, cfg),
@@ -489,6 +501,14 @@ pub fn render_web_ui(allow_local_scan: bool) -> String {
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>PQC Radar — Post-Quantum Readiness Checker</title>
+<meta name="description" content="Check if any website, SSH server, or GitHub repo is ready for post-quantum encryption (X25519MLKEM768, live certs, CycloneDX 1.6 CBOM)." />
+<meta property="og:title" content="PQC Radar — Is your encryption ready for post-quantum?" />
+<meta property="og:description" content="Free open-source checker for live TLS X25519MLKEM768, X.509 certificates, SSH PQC, and GitHub repositories." />
+<meta property="og:type" content="website" />
+<meta property="og:url" content="https://pqradar.reziiix.com" />
+<meta name="twitter:card" content="summary" />
+<meta name="twitter:title" content="PQC Radar — Post-Quantum Readiness Checker" />
+<meta name="twitter:description" content="Check any website, SSH server, or GitHub repo for post-quantum encryption in 3 seconds." />
 <style>
   :root {{
     --bg: #fafafa;
