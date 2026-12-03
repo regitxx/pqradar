@@ -229,7 +229,7 @@ pub fn render_html_dashboard(report: &ScanReport) -> String {
 
   <footer>
     <span>Generated locally by PQC Radar v{version} (no data uploaded)</span>
-    <span>AGPL-3.0 Open Source &middot; Commercial / Enterprise licensing available</span>
+    <span>AGPL-3.0 Open Source &middot; Commercial licensing: admin@reziiix.com</span>
   </footer>
 </div>
 

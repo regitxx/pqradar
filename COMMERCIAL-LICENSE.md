@@ -32,9 +32,8 @@ You need a **Commercial License** if your organization wants to:
 
 ## 3. How to License
 
-To request a Commercial or Enterprise License, open a discussion or inquiry via the repository maintainer:
+To request a Commercial or Enterprise License, contact:
 
-- **Maintainer:** `@regitxx` — https://github.com/regitxx/pqradar
+- **Email:** [admin@reziiix.com](mailto:admin@reziiix.com)
+- **GitHub:** https://github.com/regitxx/pqradar
 - **Subject:** `Commercial License Inquiry — <Organization Name>`
-
-*(Update this file with your dedicated licensing email or checkout link whenever you are ready to accept commercial invoices.)*

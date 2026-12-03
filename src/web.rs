@@ -664,7 +664,7 @@ pub fn render_web_ui(allow_local_scan: bool) -> String {
 
   <footer>
     <span>Free &amp; Open Source under AGPL-3.0 &middot; Built in Rust</span>
-    <span>Commercial / Enterprise fleet license available on <a href="https://github.com/regitxx/pqradar/blob/main/COMMERCIAL-LICENSE.md" target="_blank" rel="noopener">GitHub</a></span>
+    <span>Enterprise licensing: <a href="mailto:admin@reziiix.com">admin@reziiix.com</a> &middot; <a href="https://github.com/regitxx/pqradar/blob/main/COMMERCIAL-LICENSE.md" target="_blank" rel="noopener">Terms</a></span>
   </footer>
 </div>
 
@@ -674,6 +674,10 @@ let lastReport = null;
 
 function esc(s) {{
   return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;').replace(/"/g,'&quot;');
+}}
+
+function fmtInlineCode(s) {{
+  return esc(s).replace(/`([^`]+)`/g, '<code>$1</code>');
 }}
 
 function switchTab(which) {{
@@ -717,19 +721,34 @@ async function runProbe() {{
     }}
     const cls = data.pqc_protected ? 'ok' : (data.status === 'hybrid_pqc_draft_only' ? 'warn' : 'bad');
     const headline = data.pqc_protected
-      ? 'Protected against Harvest-Now-Decrypt-Later'
+      ? 'Traffic Encryption Protected (Hybrid PQC Key Exchange)'
       : (data.middlebox_drop_detected ? 'Firewall / Middlebox is dropping PQC handshakes' : 'Vulnerable — classical key exchange only');
 
     let certHtml = '';
+    let certPill = '';
     if (data.cert_metadata) {{
       const c = data.cert_metadata;
       const bitSuffix = (c.public_key_bits && !String(c.public_key_algorithm).includes(String(c.public_key_bits))) ? ('-' + c.public_key_bits) : '';
+      const certIsPq = String(c.public_key_algorithm).toUpperCase().includes('ML-DSA') || String(c.public_key_algorithm).toUpperCase().includes('SLH-DSA');
+      certPill = certIsPq
+        ? '<span class="pill sev-info">Quantum-Safe Cert</span>'
+        : '<span class="pill sev-medium">Classical Cert (RSA/ECC)</span>';
       certHtml = `
         <div class="kv">
           <div class="k">Live Certificate</div>
-          <div><strong>${{esc(c.public_key_algorithm)}}${{bitSuffix}}</strong> (sig: ${{esc(c.signature_algorithm)}}) &middot; expires <code>${{esc(c.not_after || 'unknown')}}</code>${{c.expires_after_2030 ? ' <span class="pill sev-critical">Expires &ge; 2030</span>' : ''}}<br><span style="color:var(--muted)">${{esc(c.subject)}} &middot; Issuer: ${{esc(c.issuer)}}</span></div>
+          <div><strong>${{esc(c.public_key_algorithm)}}${{bitSuffix}}</strong> ${{certPill}} &middot; expires <code>${{esc(c.not_after || 'unknown')}}</code>${{c.expires_after_2030 ? ' <span class="pill sev-critical">Expires &ge; 2030</span>' : ''}}<br><span style="color:var(--muted)">${{esc(c.subject)}} &middot; Issuer: ${{esc(c.issuer)}}</span></div>
         </div>`;
     }}
+
+    const kexPill = data.pqc_protected
+      ? '<span class="pill sev-info">Quantum-Safe</span>'
+      : '<span class="pill sev-critical">Vulnerable</span>';
+
+    const edgeNote = (proto === 'tls' && data.pqc_protected)
+      ? `<div style="margin-top:12px;padding:10px 12px;background:var(--subtle);border:1px solid var(--border);border-radius:6px;font-size:12px;color:var(--muted);">
+           <strong>Why did this pass?</strong> Modern hosts/CDNs (Cloudflare, Vercel, AWS, Google, OpenSSL 3.5+, Go 1.24+) enable <code>X25519MLKEM768</code> automatically at the edge. That protects live traffic in transit from being recorded and decrypted later — it does <em>not</em> cover your certificate authority, backend code, JWTs, SSH servers, or crypto wallets. Use the <strong>Codebase / GitHub Repo</strong> tab to audit the rest of your stack.
+         </div>`
+      : '';
 
     const badgeUrl = `${{location.origin}}/badge/tls?host=${{encodeURIComponent(host)}}&port=${{port}}`;
     const badgeBlock = proto === 'tls' ? `
@@ -749,13 +768,14 @@ async function runProbe() {{
         </div>
         <div class="kv-list">
           <div class="kv"><div class="k">Protocol</div><div>${{esc(data.negotiated_version || data.protocol.toUpperCase())}}${{data.server_banner ? ` &middot; <code>${{esc(data.server_banner)}}</code>` : ''}}</div></div>
-          <div class="kv"><div class="k">Key Exchange</div><div><strong>${{esc(data.negotiated_group_or_kex || 'None')}}</strong> ${{data.negotiated_group_codepoint ? `<code>(${{esc(data.negotiated_group_codepoint)}})</code>` : ''}}</div></div>
+          <div class="kv"><div class="k">Key Exchange</div><div><strong>${{esc(data.negotiated_group_or_kex || 'None')}}</strong> ${{data.negotiated_group_codepoint ? `<code>(${{esc(data.negotiated_group_codepoint)}})</code>` : ''}} ${{kexPill}}</div></div>
           ${{certHtml}}
           <div class="kv"><div class="k">Middlebox Check</div><div>${{data.middlebox_drop_detected ? '<strong style="color:var(--bad)">Failed — >1.2 KB PQC ClientHello dropped</strong>' : 'Clean — no packet drop detected'}}</div></div>
-          <div class="kv"><div class="k">Diagnosis</div><div>${{esc(data.diagnosis)}}</div></div>
-          <div class="kv"><div class="k">Next Step</div><div>${{esc(data.recommendation)}}</div></div>
+          <div class="kv"><div class="k">Diagnosis</div><div>${{fmtInlineCode(data.diagnosis)}}</div></div>
+          <div class="kv"><div class="k">Next Step</div><div>${{fmtInlineCode(data.recommendation)}}</div></div>
           ${{badgeBlock}}
         </div>
+        ${{edgeNote}}
       </div>`;
   }} catch (e) {{
     out.innerHTML = `<div class="card" style="color:var(--bad)">Request failed: ${{esc(e.message)}}</div>`;
