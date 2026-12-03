@@ -541,9 +541,21 @@ pub fn render_web_ui(allow_local_scan: bool) -> String {
   }}
   .brand {{ font-size: 16px; font-weight: 600; letter-spacing: -0.02em; }}
   .brand span {{ color: var(--muted); font-weight: 400; font-size: 13px; margin-left: 6px; }}
-  .nav-links {{ display: flex; gap: 16px; font-size: 13px; }}
+  .nav-links {{ display: flex; gap: 14px; align-items: center; font-size: 13px; }}
   .nav-links a {{ color: var(--muted); text-decoration: none; }}
   .nav-links a:hover {{ color: var(--ink); }}
+  .star-btn {{
+    display: inline-flex; align-items: center; gap: 6px;
+    background: var(--surface); color: var(--ink) !important;
+    border: 1px solid var(--border); border-radius: 6px;
+    padding: 5px 10px; font-size: 12px; font-weight: 500;
+    text-decoration: none; transition: background 0.12s, border-color 0.12s;
+  }}
+  .star-btn:hover {{ background: var(--subtle); border-color: #d4d4d8; }}
+  .star-count {{
+    padding-left: 6px; margin-left: 2px; border-left: 1px solid var(--border);
+    color: var(--muted); font-variant-numeric: tabular-nums;
+  }}
   .hero h1 {{ margin: 0; font-size: 28px; font-weight: 600; letter-spacing: -0.03em; line-height: 1.25; }}
   .hero p {{ margin: 8px 0 24px; color: var(--muted); font-size: 15px; max-width: 620px; }}
   .tabs {{
@@ -628,8 +640,12 @@ pub fn render_web_ui(allow_local_scan: bool) -> String {
   <nav>
     <div class="brand">PQC Radar <span>v{version}</span></div>
     <div class="nav-links">
-      <a href="https://github.com/regitxx/pqradar" target="_blank" rel="noopener">GitHub</a>
       <a href="https://github.com/regitxx/pqradar/blob/main/COMMERCIAL-LICENSE.md" target="_blank" rel="noopener">Enterprise</a>
+      <a class="star-btn" href="https://github.com/regitxx/pqradar" target="_blank" rel="noopener" aria-label="Star PQC Radar on GitHub">
+        <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></svg>
+        <span>Star on GitHub</span>
+        <span id="gh-stars" class="star-count" style="display:none;"></span>
+      </a>
     </div>
   </nav>
 
@@ -884,6 +900,17 @@ function downloadObj(obj, filename) {{
   a.download = filename;
   a.click();
 }}
+
+fetch('https://api.github.com/repos/regitxx/pqradar')
+  .then(r => r.ok ? r.json() : null)
+  .then(d => {{
+    if (d && typeof d.stargazers_count === 'number') {{
+      const el = document.getElementById('gh-stars');
+      el.textContent = d.stargazers_count.toLocaleString();
+      el.style.display = 'inline';
+    }}
+  }})
+  .catch(() => {{}});
 </script>
 </body>
 </html>
