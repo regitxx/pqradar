@@ -2,9 +2,9 @@ use std::fs;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{IpAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -238,6 +238,7 @@ pub fn route_request_with_context(
         },
         ("GET", "/api/probe/tls") => handle_probe_api("tls", query, cfg, analytics, meta),
         ("GET", "/api/probe/ssh") => handle_probe_api("ssh", query, cfg, analytics, meta),
+        ("GET", "/api/leaderboard") => handle_leaderboard_api(),
         ("GET", "/badge/tls") => handle_badge_tls(query, cfg, analytics, meta),
         ("POST", "/api/scan") => handle_scan_api(body, cfg, analytics, meta),
         ("GET", "/api/admin/stats") => handle_admin_api(false, query, cfg, analytics, meta),
@@ -286,6 +287,102 @@ fn handle_admin_api(
     } else {
         HttpResponse::ok_json(&store.summarize())
     }
+}
+
+const LEADERBOARD_TARGETS: &[(&str, &str)] = &[
+    // Exposed / Notable Giants + Top Tech, Banks & Crypto
+    ("amazon.com", "AI & Big Tech"),
+    ("github.com", "AI & Big Tech"),
+    ("nvidia.com", "AI & Big Tech"),
+    ("slack.com", "AI & Big Tech"),
+    ("netflix.com", "AI & Big Tech"),
+    ("openai.com", "AI & Big Tech"),
+    ("anthropic.com", "AI & Big Tech"),
+    ("google.com", "AI & Big Tech"),
+    ("apple.com", "AI & Big Tech"),
+    ("microsoft.com", "AI & Big Tech"),
+    ("cloudflare.com", "AI & Big Tech"),
+    ("stripe.com", "Banks & Payments"),
+    ("chase.com", "Banks & Payments"),
+    ("jpmorgan.com", "Banks & Payments"),
+    ("citi.com", "Banks & Payments"),
+    ("goldmansachs.com", "Banks & Payments"),
+    ("paypal.com", "Banks & Payments"),
+    ("visa.com", "Banks & Payments"),
+    ("okx.com", "Crypto & Web3"),
+    ("coinbase.com", "Crypto & Web3"),
+    ("binance.com", "Crypto & Web3"),
+    ("kraken.com", "Crypto & Web3"),
+    ("uniswap.org", "Crypto & Web3"),
+    ("ledger.com", "Crypto & Web3"),
+];
+
+static LEADERBOARD_CACHE: OnceLock<Mutex<Option<(Instant, Value)>>> = OnceLock::new();
+
+fn handle_leaderboard_api() -> HttpResponse {
+    let cache = LEADERBOARD_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(guard) = cache.lock() {
+        if let Some((ts, ref payload)) = *guard {
+            if ts.elapsed() < Duration::from_secs(900) {
+                return HttpResponse::ok_json(payload);
+            }
+        }
+    }
+
+    // Probe all 24 iconic domains in parallel via real raw TLS 1.3 X25519MLKEM768 wire checks
+    let mut results: Vec<Value> = thread::scope(|s| {
+        let handles: Vec<_> = LEADERBOARD_TARGETS
+            .iter()
+            .map(|&(host, category)| {
+                s.spawn(move || {
+                    let res = probe_tls_endpoint(host, 443, 4);
+                    let cert_algo = res
+                        .cert_metadata
+                        .as_ref()
+                        .map(|c| c.public_key_algorithm.clone());
+                    json!({
+                        "host": host,
+                        "category": category,
+                        "pqc_protected": res.pqc_protected,
+                        "status": format!("{:?}", res.status).to_lowercase(),
+                        "kex": res.negotiated_group_or_kex,
+                        "tls_version": res.negotiated_version,
+                        "cert_algo": cert_algo,
+                        "latency_ms": res.latency_ms,
+                    })
+                })
+            })
+            .collect();
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
+    });
+
+    // Sort vulnerable (not PQC protected) sites first so visitors immediately see who is still exposed
+    results.sort_by(|a, b| {
+        let a_ok = a["pqc_protected"].as_bool().unwrap_or(false);
+        let b_ok = b["pqc_protected"].as_bool().unwrap_or(false);
+        a_ok.cmp(&b_ok)
+            .then_with(|| a["host"].as_str().unwrap_or("").cmp(b["host"].as_str().unwrap_or("")))
+    });
+
+    let total = results.len();
+    let pqc_ready = results
+        .iter()
+        .filter(|r| r["pqc_protected"].as_bool().unwrap_or(false))
+        .count();
+    let vulnerable = total.saturating_sub(pqc_ready);
+
+    let payload = json!({
+        "updated_unix": SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0),
+        "total": total,
+        "pqc_ready": pqc_ready,
+        "vulnerable": vulnerable,
+        "entries": results,
+    });
+
+    if let Ok(mut guard) = cache.lock() {
+        *guard = Some((Instant::now(), payload.clone()));
+    }
+    HttpResponse::ok_json(&payload)
 }
 
 fn parse_query_param(query: &str, key: &str) -> Option<String> {
@@ -672,6 +769,7 @@ pub fn render_web_ui(allow_local_scan: bool) -> String {
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width, initial-scale=1" />
 <title>PQC Radar — Post-Quantum Readiness Checker</title>
+<link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2318181b'/%3E%3Ctext x='16' y='22' text-anchor='middle' font-family='sans-serif' font-weight='700' font-size='17' fill='%23ffffff'%3EP%3C/text%3E%3C/svg%3E" />
 <meta name="description" content="Check if any website, SSH server, or GitHub repo is ready for post-quantum encryption (X25519MLKEM768, live certs, CycloneDX 1.6 CBOM)." />
 <meta property="og:title" content="PQC Radar — Is your encryption ready for post-quantum?" />
 <meta property="og:description" content="Free open-source checker for live TLS X25519MLKEM768, X.509 certificates, SSH PQC, and GitHub repositories." />
@@ -811,6 +909,7 @@ pub fn render_web_ui(allow_local_scan: bool) -> String {
   <nav>
     <div class="brand">PQC Radar <span>v{version}</span></div>
     <div class="nav-links">
+      <a href="https://qvault.up.railway.app" target="_blank" rel="noopener">QVault (Crypto)</a>
       <a href="https://github.com/regitxx/pqradar/blob/main/COMMERCIAL-LICENSE.md" target="_blank" rel="noopener">Enterprise</a>
       <a class="star-btn" href="https://github.com/regitxx/pqradar" target="_blank" rel="noopener" aria-label="Star PQC Radar on GitHub">
         <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></svg>
@@ -842,9 +941,11 @@ pub fn render_web_ui(allow_local_scan: bool) -> String {
       </div>
       <div class="examples">
         <span>Try:</span>
-        <button class="chip" onclick="quickProbe('cloudflare.com','tls')">cloudflare.com</button>
-        <button class="chip" onclick="quickProbe('google.com','tls')">google.com</button>
-        <button class="chip" onclick="quickProbe('github.com','ssh')">github.com (SSH)</button>
+        <button class="chip" onclick="quickProbe('amazon.com','tls')">amazon.com</button>
+        <button class="chip" onclick="quickProbe('stripe.com','tls')">stripe.com</button>
+        <button class="chip" onclick="quickProbe('github.com','tls')">github.com</button>
+        <button class="chip" onclick="quickProbe('nvidia.com','tls')">nvidia.com</button>
+        <button class="chip" onclick="quickProbe('openai.com','tls')">openai.com</button>
       </div>
     </div>
     <div id="probe-result" class="result"></div>
@@ -868,6 +969,42 @@ pub fn render_web_ui(allow_local_scan: bool) -> String {
     </div>
     <div id="scan-result" class="result"></div>
   </div>
+
+  <!-- LIVE POST-QUANTUM INDEX LEADERBOARD -->
+  <section style="margin-top:32px;">
+    <div style="display:flex;justify-content:space-between;align-items:baseline;flex-wrap:wrap;gap:10px;margin-bottom:12px;">
+      <div>
+        <h2 style="margin:0;font-size:17px;font-weight:600;letter-spacing:-0.02em;">Live Post-Quantum Index</h2>
+        <div id="lb-summary" style="font-size:12.5px;color:var(--muted);margin-top:2px;">Probing 24 major tech, bank, and crypto servers live over TLS 1.3 (X25519MLKEM768)…</div>
+      </div>
+      <div class="examples" style="margin-top:0;">
+        <button class="chip" onclick="filterLb('all')">All</button>
+        <button class="chip" onclick="filterLb('vuln')">Still Exposed</button>
+        <button class="chip" onclick="filterLb('AI & Big Tech')">AI &amp; Big Tech</button>
+        <button class="chip" onclick="filterLb('Banks & Payments')">Banks &amp; Payments</button>
+        <button class="chip" onclick="filterLb('Crypto & Web3')">Crypto &amp; Web3</button>
+      </div>
+    </div>
+    <div class="card" style="padding:14px 18px;">
+      <div style="overflow-x:auto;">
+        <table>
+          <thead><tr><th>Site</th><th>Category</th><th>Status</th><th>Negotiated Key Exchange</th><th></th></tr></thead>
+          <tbody id="lb-body"><tr><td colspan="5" style="color:var(--muted);">Loading live TLS wire probes…</td></tr></tbody>
+        </table>
+      </div>
+    </div>
+  </section>
+
+  <!-- QVAULT CROSS-LINK -->
+  <section style="margin-top:20px;">
+    <div class="card" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:14px;background:var(--subtle);">
+      <div style="max-width:640px;">
+        <div style="font-weight:600;font-size:14px;">Hold ETH or USDC? TLS upgrades don&apos;t protect secp256k1 wallets.</div>
+        <div style="color:var(--muted);font-size:13px;margin-top:2px;">Try <strong>QVault</strong> — our open-source zero-curve, zero-lattice post-quantum Ethereum vault (<code>47,795</code> verify gas, 75&times; cheaper than Solidity Falcon-512, 100% browser WASM keys).</div>
+      </div>
+      <a class="star-btn" style="padding:8px 14px;font-size:13px;" href="https://qvault.up.railway.app" target="_blank" rel="noopener">Open QVault &rarr;</a>
+    </div>
+  </section>
 
   <footer>
     <span>Free &amp; Open Source under AGPL-3.0 &middot; Built in Rust</span>
@@ -1082,6 +1219,44 @@ fetch('https://api.github.com/repos/regitxx/pqradar')
     }}
   }})
   .catch(() => {{}});
+
+let lbEntries = [];
+function renderLb(entries) {{
+  const body = document.getElementById('lb-body');
+  if (!entries.length) {{
+    body.innerHTML = '<tr><td colspan="5" style="color:var(--muted);">No sites match this filter.</td></tr>';
+    return;
+  }}
+  body.innerHTML = entries.map(e => {{
+    const pill = e.pqc_protected
+      ? '<span class="pill sev-info">PQC Ready</span>'
+      : (e.status === 'legacytls' ? '<span class="pill sev-critical">Legacy TLS 1.2</span>' : '<span class="pill sev-critical">Classical Only</span>');
+    const kex = e.kex ? `<code>${{esc(e.kex)}}</code>` : (e.tls_version ? `<code>${{esc(e.tls_version)}}</code>` : '<span style="color:var(--muted);">none</span>');
+    return `<tr>
+      <td><strong>${{esc(e.host)}}</strong></td>
+      <td style="color:var(--muted);">${{esc(e.category)}}</td>
+      <td>${{pill}}</td>
+      <td>${{kex}}</td>
+      <td style="text-align:right;"><button class="secondary" onclick="window.scrollTo({{top:0,behavior:'smooth'}});quickProbe('${{esc(e.host)}}','tls')">Re-check</button></td>
+    </tr>`;
+  }}).join('');
+}}
+function filterLb(cat) {{
+  if (cat === 'all') renderLb(lbEntries);
+  else if (cat === 'vuln') renderLb(lbEntries.filter(e => !e.pqc_protected));
+  else renderLb(lbEntries.filter(e => e.category === cat));
+}}
+fetch('/api/leaderboard')
+  .then(r => r.json())
+  .then(d => {{
+    lbEntries = d.entries || [];
+    document.getElementById('lb-summary').innerHTML =
+      `Live TLS 1.3 wire check across ${{d.total}} major sites: <strong style="color:var(--bad);">${{d.vulnerable}} still exposed</strong> · <strong style="color:var(--ok);">${{d.pqc_ready}} PQC ready</strong> (refreshes every 15 min).`;
+    renderLb(lbEntries);
+  }})
+  .catch(() => {{
+    document.getElementById('lb-body').innerHTML = '<tr><td colspan="5" style="color:var(--muted);">Live index unavailable — use the checker above to probe any site directly.</td></tr>';
+  }});
 </script>
 </body>
 </html>
