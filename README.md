@@ -1,9 +1,9 @@
 # PQC Radar (`pqradar`)
 
-[![Live Web Checker](https://pqradar.up.railway.app/badge/tls?host=pqradar.up.railway.app)](https://pqradar.reziiix.com)
+[![Live Web Checker](https://pqradar.reziiix.com/badge/tls?host=pqradar.reziiix.com)](https://pqradar.reziiix.com)
 [![License: AGPL-3.0 + Commercial](https://img.shields.io/badge/license-AGPL--3.0%20%7C%20Commercial-18181b)](COMMERCIAL-LICENSE.md)
 
-**Live Web Checker:** **https://pqradar.reziiix.com** *(mirror: https://pqradar.up.railway.app)*
+**Live Web Checker:** **https://pqradar.reziiix.com**
 
 **Fast, zero-dependency Post-Quantum Cryptography (PQC) scanner, CycloneDX 1.6 CBOM generator, live TLS/SSH hybrid & certificate prober, automated config patcher, minimal Web UI, and MCP server.**
 

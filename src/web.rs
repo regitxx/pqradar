@@ -146,6 +146,7 @@ fn handle_connection(
 
     // Read headers
     let mut content_length = 0usize;
+    let mut host_header: Option<String> = None;
     let mut meta = RequestMeta::default();
     loop {
         let mut line = String::new();
@@ -158,6 +159,8 @@ fn handle_connection(
             let val = v.trim();
             if key.eq_ignore_ascii_case("content-length") {
                 content_length = val.parse().unwrap_or(0);
+            } else if key.eq_ignore_ascii_case("host") {
+                host_header = Some(val.to_ascii_lowercase());
             } else if key.eq_ignore_ascii_case("authorization") {
                 meta.authorization = Some(val.to_string());
             } else if key.eq_ignore_ascii_case("referer") {
@@ -165,6 +168,18 @@ fn handle_connection(
             } else if key.eq_ignore_ascii_case("user-agent") {
                 meta.user_agent = Some(val.chars().take(160).collect());
             }
+        }
+    }
+
+    if let Some(ref host) = host_header {
+        let bare_host = host.split(':').next().unwrap_or("");
+        if bare_host.ends_with(".railway.app") && target != "/health" && target.starts_with('/') {
+            let redirect = format!(
+                "HTTP/1.1 301 Moved Permanently\r\nLocation: https://pqradar.reziiix.com{target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            stream.write_all(redirect.as_bytes()).map_err(|e| e.to_string())?;
+            let _ = stream.flush();
+            return Ok(());
         }
     }
 
@@ -909,7 +924,7 @@ pub fn render_web_ui(allow_local_scan: bool) -> String {
   <nav>
     <div class="brand">PQC Radar <span>v{version}</span></div>
     <div class="nav-links">
-      <a href="https://qvault.up.railway.app" target="_blank" rel="noopener">QVault (Crypto)</a>
+      <a href="https://qvault.reziiix.com" target="_blank" rel="noopener">QVault (Crypto)</a>
       <a href="https://github.com/regitxx/pqradar/blob/main/COMMERCIAL-LICENSE.md" target="_blank" rel="noopener">Enterprise</a>
       <a class="star-btn" href="https://github.com/regitxx/pqradar" target="_blank" rel="noopener" aria-label="Star PQC Radar on GitHub">
         <svg width="14" height="14" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M8 .25a.75.75 0 0 1 .673.418l1.882 3.815 4.21.612a.75.75 0 0 1 .416 1.279l-3.046 2.97.719 4.192a.751.751 0 0 1-1.088.791L8 12.347l-3.766 1.98a.75.75 0 0 1-1.088-.79l.72-4.194L.818 6.374a.75.75 0 0 1 .416-1.28l4.21-.611L7.327.668A.75.75 0 0 1 8 .25Z"/></svg>
@@ -999,10 +1014,10 @@ pub fn render_web_ui(allow_local_scan: bool) -> String {
   <section style="margin-top:20px;">
     <div class="card" style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:14px;background:var(--subtle);">
       <div style="max-width:640px;">
-        <div style="font-weight:600;font-size:14px;">Hold ETH or USDC? TLS upgrades don&apos;t protect secp256k1 wallets.</div>
-        <div style="color:var(--muted);font-size:13px;margin-top:2px;">Try <strong>QVault</strong> — our open-source zero-curve, zero-lattice post-quantum Ethereum vault (<code>47,795</code> verify gas, 75&times; cheaper than Solidity Falcon-512, 100% browser WASM keys).</div>
+        <div style="font-weight:600;font-size:14px;">Hold ETH, USDC, or run a Safe&#123;Wallet&#125; multisig? TLS upgrades don&apos;t protect secp256k1 wallets.</div>
+        <div style="color:var(--muted);font-size:13px;margin-top:2px;">Try <strong>QVault</strong> — our open-source zero-curve, zero-lattice post-quantum Ethereum smart vault &amp; drop-in Safe&#123;Wallet&#125; Guard (<code>47,795</code> verify gas, ~75&times; cheaper than Falcon-512, 100% browser WASM keys).</div>
       </div>
-      <a class="star-btn" style="padding:8px 14px;font-size:13px;" href="https://qvault.up.railway.app" target="_blank" rel="noopener">Open QVault &rarr;</a>
+      <a class="star-btn" style="padding:8px 14px;font-size:13px;" href="https://qvault.reziiix.com" target="_blank" rel="noopener">Open QVault &rarr;</a>
     </div>
   </section>
 
